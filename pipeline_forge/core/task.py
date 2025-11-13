@@ -1,144 +1,152 @@
-defmodule PipelineForge.Core.Task do
-  @moduledoc """
-  Core task structure and execution logic for pipeline tasks.
-  Handles task lifecycle, dependencies, and retry mechanisms.
-  """
+import asyncio
+import time
+from typing import Dict, Any, List, Optional, Callable
+from enum import Enum
+from dataclasses import dataclass, field
+from pipeline_forge.core.retry import RetryManager, RetryConfig, CircuitBreakerConfig
 
-  defstruct [
-    :id,
-    :name,
-    :type,
-    :config,
-    :depends_on,
-    :retry_config,
-    :status,
-    :start_time,
-    :end_time,
-    :attempts,
-    :error,
-    :result
-  ]
 
-  @type status :: :pending | :running | :completed | :failed | :retrying
-  
-  @type t :: %__MODULE__{
-    id: String.t(),
-    name: String.t(),
-    type: String.t(),
-    config: map(),
-    depends_on: [String.t()],
-    retry_config: map(),
-    status: status(),
-    start_time: DateTime.t() | nil,
-    end_time: DateTime.t() | nil,
-    attempts: non_neg_integer(),
-    error: String.t() | nil,
-    result: any()
-  }
+class TaskStatus(Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    RETRYING = "retrying"
+    SKIPPED = "skipped"
 
-  @doc """
-  Creates a new task from configuration.
-  """
-  @spec new(map()) :: t()
-  def new(task_config) do
-    %__MODULE__{
-      id: generate_task_id(),
-      name: Map.get(task_config, :name),
-      type: Map.get(task_config, :type, "transform"),
-      config: Map.get(task_config, :config, %{}),
-      depends_on: Map.get(task_config, :depends_on, []),
-      retry_config: Map.get(task_config, :retry, default_retry_config()),
-      status: :pending,
-      attempts: 0
-    }
-  end
 
-  @doc """
-  Checks if a task is ready to run based on its dependencies.
-  """
-  @spec ready_to_run?(t(), [t()]) :: boolean()
-  def ready_to_run?(%__MODULE__{status: :pending, depends_on: deps}, completed_tasks) do
-    completed_names = MapSet.new(completed_tasks, & &1.name)
-    deps_set = MapSet.new(deps)
+class TaskPriority(Enum):
+    LOW = 1
+    NORMAL = 2
+    HIGH = 3
+    CRITICAL = 4
+
+
+@dataclass
+class TaskMetrics:
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+    execution_time: float = 0.0
+    retry_count: int = 0
+    memory_usage: float = 0.0
+    cpu_usage: float = 0.0
     
-    MapSet.subset?(deps_set, completed_names)
-  end
-  def ready_to_run?(_, _), do: false
+    @property
+    def duration(self) -> float:
+        if self.start_time and self.end_time:
+            return self.end_time - self.start_time
+        return 0.0
 
-  @doc """
-  Marks a task as started and updates timestamps.
-  """
-  @spec start(t()) :: t()
-  def start(%__MODULE__{} = task) do
-    %{task |
-      status: :running,
-      start_time: DateTime.utc_now(),
-      attempts: task.attempts + 1
-    }
-  end
 
-  @doc """
-  Marks a task as completed with result.
-  """
-  @spec complete(t(), any()) :: t()
-  def complete(%__MODULE__{} = task, result) do
-    %{task |
-      status: :completed,
-      end_time: DateTime.utc_now(),
-      result: result,
-      error: nil
-    }
-  end
+@dataclass 
+class TaskConfig:
+    timeout: Optional[float] = None
+    retry_config: Optional[RetryConfig] = None
+    circuit_config: Optional[CircuitBreakerConfig] = None
+    priority: TaskPriority = TaskPriority.NORMAL
+    tags: List[str] = field(default_factory=list)
+    environment: Dict[str, Any] = field(default_factory=dict)
 
-  @doc """
-  Marks a task as failed with error information.
-  Determines if retry should be attempted based on retry configuration.
-  """
-  @spec fail(t(), String.t()) :: t()
-  def fail(%__MODULE__{} = task, error_message) do
-    max_attempts = get_in(task.retry_config, [:max_attempts]) || 3
+
+class Task:
+    def __init__(self, 
+                 task_id: str, 
+                 name: str, 
+                 command: str,
+                 config: Optional[TaskConfig] = None,
+                 dependencies: Optional[List[str]] = None):
+        self.task_id = task_id
+        self.name = name
+        self.command = command
+        self.config = config or TaskConfig()
+        self.dependencies = dependencies or []
+        self.status = TaskStatus.PENDING
+        self.result = None
+        self.error = None
+        self.metrics = TaskMetrics()
+        self.retry_manager = RetryManager(
+            retry_config=self.config.retry_config,
+            circuit_config=self.config.circuit_config
+        )
+        self._execution_context = {}
     
-    new_status = if task.attempts < max_attempts, do: :retrying, else: :failed
+    async def execute(self, context: Dict[str, Any] = None) -> Any:
+        """Execute the task with retry logic and metrics collection"""
+        self._execution_context = context or {}
+        self.metrics.start_time = time.time()
+        
+        try:
+            self.status = TaskStatus.RUNNING
+            
+            # Execute with retry logic
+            self.result = await self.retry_manager.execute_with_retry(
+                self._run_task
+            )
+            
+            self.status = TaskStatus.COMPLETED
+            self.metrics.end_time = time.time()
+            return self.result
+            
+        except Exception as e:
+            self.status = TaskStatus.FAILED
+            self.error = str(e)
+            self.metrics.end_time = time.time()
+            raise e
     
-    %{task |
-      status: new_status,
-      end_time: if(new_status == :failed, do: DateTime.utc_now(), else: nil),
-      error: error_message
-    }
-  end
-
-  @doc """
-  Calculates retry delay based on exponential backoff configuration.
-  """
-  @spec retry_delay(t()) :: non_neg_integer()
-  def retry_delay(%__MODULE__{retry_config: config, attempts: attempts}) do
-    base_delay = Map.get(config, :backoff_ms, 1000)
-    exponential = Map.get(config, :exponential, true)
+    async def _run_task(self) -> Any:
+        """Internal method to run the actual task logic"""
+        # This is a placeholder - in real implementation, this would:
+        # 1. Parse and execute the command
+        # 2. Handle different task types (shell, python, etc.)
+        # 3. Apply environment variables
+        # 4. Handle timeouts
+        
+        # Simulate task execution
+        if self.config.timeout:
+            try:
+                await asyncio.wait_for(
+                    self._execute_command(), 
+                    timeout=self.config.timeout
+                )
+            except asyncio.TimeoutError:
+                raise Exception(f"Task {self.task_id} timed out after {self.config.timeout} seconds")
+        else:
+            await self._execute_command()
+        
+        return {"task_id": self.task_id, "status": "success"}
     
-    if exponential do
-      base_delay * :math.pow(2, attempts - 1) |> round()
-    else
-      base_delay
-    end
-  end
-
-  @doc """
-  Resets task status for retry attempt.
-  """
-  @spec reset_for_retry(t()) :: t()
-  def reset_for_retry(%__MODULE__{status: :retrying} = task) do
-    %{task | status: :pending, error: nil}
-  end
-
-  defp generate_task_id do
-    :crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)
-  end
-
-  defp default_retry_config do
-    %{
-      max_attempts: 3,
-      backoff_ms: 1000,
-      exponential: true
-    }
-  end
-end
+    async def _execute_command(self):
+        """Execute the actual command - placeholder for now"""
+        # Simulate some work
+        await asyncio.sleep(0.1)
+        
+        # Simulate occasional failures for testing retry logic
+        import random
+        if random.random() < 0.1:  # 10% failure rate for testing
+            raise Exception(f"Simulated failure in task {self.task_id}")
+    
+    def can_run(self, completed_tasks: set) -> bool:
+        """Check if task dependencies are satisfied"""
+        return all(dep_id in completed_tasks for dep_id in self.dependencies)
+    
+    def get_status_info(self) -> Dict[str, Any]:
+        """Get comprehensive task status information"""
+        return {
+            "task_id": self.task_id,
+            "name": self.name,
+            "status": self.status.value,
+            "dependencies": self.dependencies,
+            "priority": self.config.priority.value,
+            "tags": self.config.tags,
+            "metrics": {
+                "duration": self.metrics.duration,
+                "retry_count": self.metrics.retry_count,
+                "start_time": self.metrics.start_time,
+                "end_time": self.metrics.end_time
+            },
+            "retry_status": self.retry_manager.get_status(),
+            "error": self.error
+        }
+    
+    def __repr__(self) -> str:
+        return f"Task(id={self.task_id}, name={self.name}, status={self.status.value})"
