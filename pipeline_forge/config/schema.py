@@ -1,130 +1,198 @@
-"""Pipeline configuration schema validation."""
+"""JSON schema definitions for pipeline configuration validation."""
 
-from typing import Dict, List, Any, Optional
-from dataclasses import dataclass
-import yaml
-from pathlib import Path
+# Core pipeline configuration schema
+PIPELINE_SCHEMA = {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "required": ["name", "version", "tasks"],
+    "properties": {
+        "name": {
+            "type": "string",
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+            "minLength": 1,
+            "maxLength": 100
+        },
+        "version": {
+            "type": "string",
+            "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "description": {
+            "type": "string",
+            "maxLength": 500
+        },
+        "settings": {
+            "type": "object",
+            "properties": {
+                "max_parallel_tasks": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 86400
+                },
+                "retry_policy": {
+                    "type": "object",
+                    "properties": {
+                        "max_attempts": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 10
+                        },
+                        "base_delay_seconds": {
+                            "type": "number",
+                            "minimum": 0.1,
+                            "maximum": 60
+                        },
+                        "max_delay_seconds": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 3600
+                        },
+                        "backoff_multiplier": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 10
+                        }
+                    },
+                    "additionalProperties": False
+                },
+                "circuit_breaker": {
+                    "type": "object",
+                    "properties": {
+                        "failure_threshold": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100
+                        },
+                        "recovery_timeout_seconds": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 3600
+                        },
+                        "half_open_max_calls": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 50
+                        }
+                    },
+                    "additionalProperties": False
+                }
+            },
+            "additionalProperties": False
+        },
+        "tasks": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "required": ["name", "type"],
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+                        "minLength": 1,
+                        "maxLength": 100
+                    },
+                    "type": {
+                        "type": "string",
+                        "enum": ["command", "script", "plugin", "http", "sql"]
+                    },
+                    "description": {
+                        "type": "string",
+                        "maxLength": 200
+                    },
+                    "depends_on": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "uniqueItems": True
+                    },
+                    "config": {
+                        "type": "object"
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 86400
+                    },
+                    "retry_attempts": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10
+                    },
+                    "enabled": {
+                        "type": "boolean"
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+                        },
+                        "uniqueItems": True
+                    }
+                },
+                "additionalProperties": False
+            }
+        },
+        "variables": {
+            "type": "object",
+            "patternProperties": {
+                "^[a-zA-Z][a-zA-Z0-9_]*$": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "number"},
+                        {"type": "boolean"}
+                    ]
+                }
+            },
+            "additionalProperties": False
+        }
+    },
+    "additionalProperties": False
+}
 
-
-@dataclass
-class TaskConfig:
-    """Configuration for a pipeline task."""
-    name: str
-    type: str
-    command: str
-    dependencies: List[str]
-    retry: Optional[Dict[str, Any]] = None
-    timeout: Optional[int] = None
-    resources: Optional[Dict[str, Any]] = None
-    plugins: Optional[List[str]] = None
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> 'TaskConfig':
-        """Create TaskConfig from dictionary."""
-        return cls(
-            name=data['name'],
-            type=data.get('type', 'command'),
-            command=data['command'],
-            dependencies=data.get('dependencies', []),
-            retry=data.get('retry'),
-            timeout=data.get('timeout'),
-            resources=data.get('resources'),
-            plugins=data.get('plugins')
-        )
-
-
-@dataclass
-class PipelineConfig:
-    """Complete pipeline configuration."""
-    name: str
-    description: Optional[str]
-    version: str
-    tasks: List[TaskConfig]
-    global_settings: Optional[Dict[str, Any]] = None
-    environment: Optional[Dict[str, str]] = None
-
-    @classmethod
-    def from_yaml(cls, yaml_path: Path) -> 'PipelineConfig':
-        """Load pipeline configuration from YAML file."""
-        with open(yaml_path, 'r') as f:
-            data = yaml.safe_load(f)
-        
-        return cls(
-            name=data['name'],
-            description=data.get('description'),
-            version=data['version'],
-            tasks=[TaskConfig.from_dict(task) for task in data['tasks']],
-            global_settings=data.get('global_settings'),
-            environment=data.get('environment')
-        )
-
-    def validate(self) -> List[str]:
-        """Validate pipeline configuration and return list of errors."""
-        errors = []
-        
-        # Check required fields
-        if not self.name:
-            errors.append("Pipeline name is required")
-        if not self.version:
-            errors.append("Pipeline version is required")
-        if not self.tasks:
-            errors.append("Pipeline must have at least one task")
-        
-        # Check task names are unique
-        task_names = [task.name for task in self.tasks]
-        if len(task_names) != len(set(task_names)):
-            errors.append("Task names must be unique")
-        
-        # Check dependencies exist
-        for task in self.tasks:
-            for dep in task.dependencies:
-                if dep not in task_names:
-                    errors.append(f"Task '{task.name}' depends on non-existent task '{dep}'")
-        
-        return errors
-
-
-class SchemaValidator:
-    """Validates pipeline YAML against schema."""
-    
-    REQUIRED_FIELDS = {
-        'pipeline': ['name', 'version', 'tasks'],
-        'task': ['name', 'command']
+# Task-specific schemas for different task types
+TASK_SCHEMAS = {
+    "command": {
+        "type": "object",
+        "required": ["command"],
+        "properties": {
+            "command": {"type": "string", "minLength": 1},
+            "working_directory": {"type": "string"},
+            "environment": {
+                "type": "object",
+                "patternProperties": {
+                    "^[a-zA-Z_][a-zA-Z0-9_]*$": {"type": "string"}
+                }
+            }
+        },
+        "additionalProperties": False
+    },
+    "script": {
+        "type": "object",
+        "required": ["script_path"],
+        "properties": {
+            "script_path": {"type": "string", "minLength": 1},
+            "interpreter": {"type": "string"},
+            "arguments": {
+                "type": "array",
+                "items": {"type": "string"}
+            }
+        },
+        "additionalProperties": False
+    },
+    "plugin": {
+        "type": "object",
+        "required": ["plugin_name"],
+        "properties": {
+            "plugin_name": {"type": "string", "minLength": 1},
+            "parameters": {"type": "object"}
+        },
+        "additionalProperties": False
     }
-    
-    VALID_TASK_TYPES = ['command', 'python', 'sql', 'http', 'custom']
-    
-    @classmethod
-    def validate_yaml(cls, yaml_path: Path) -> List[str]:
-        """Validate YAML file structure and content."""
-        errors = []
-        
-        try:
-            config = PipelineConfig.from_yaml(yaml_path)
-            errors.extend(config.validate())
-            
-            # Additional validations
-            for task in config.tasks:
-                if task.type not in cls.VALID_TASK_TYPES:
-                    errors.append(f"Invalid task type '{task.type}' in task '{task.name}'")
-                
-                if task.retry:
-                    cls._validate_retry_config(task.retry, task.name, errors)
-                    
-        except yaml.YAMLError as e:
-            errors.append(f"Invalid YAML syntax: {e}")
-        except Exception as e:
-            errors.append(f"Configuration error: {e}")
-        
-        return errors
-    
-    @classmethod
-    def _validate_retry_config(cls, retry_config: Dict[str, Any], task_name: str, errors: List[str]):
-        """Validate retry configuration."""
-        if 'max_attempts' in retry_config:
-            if not isinstance(retry_config['max_attempts'], int) or retry_config['max_attempts'] < 1:
-                errors.append(f"Task '{task_name}': max_attempts must be positive integer")
-        
-        if 'backoff_factor' in retry_config:
-            if not isinstance(retry_config['backoff_factor'], (int, float)) or retry_config['backoff_factor'] < 0:
-                errors.append(f"Task '{task_name}': backoff_factor must be non-negative number")
+}
