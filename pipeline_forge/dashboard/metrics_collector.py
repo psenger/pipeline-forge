@@ -1,149 +1,225 @@
-"""Metrics collection and aggregation for pipeline monitoring."""
-
 import time
-from typing import Dict, List, Optional, Any
-from dataclasses import dataclass, field
-from collections import defaultdict, deque
 import threading
+from collections import defaultdict, deque
+from typing import Dict, Any, List, Optional
+from dataclasses import dataclass, field
 
 
 @dataclass
-class PerformanceMetrics:
-    """Performance metrics for tasks and pipelines."""
-    execution_time: float
-    memory_usage: Optional[float] = None
-    cpu_usage: Optional[float] = None
-    throughput: Optional[float] = None
-    error_rate: float = 0.0
+class TaskMetric:
+    """Represents metrics for a single task."""
+    task_id: str
+    status: str
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+    duration: Optional[float] = None
+    memory_usage: float = 0.0
+    cpu_usage: float = 0.0
+    error_message: Optional[str] = None
     retry_count: int = 0
 
 
 @dataclass
-class SystemMetrics:
-    """System-level metrics."""
-    timestamp: float
-    cpu_percent: float
-    memory_percent: float
-    disk_io: Dict[str, float] = field(default_factory=dict)
-    network_io: Dict[str, float] = field(default_factory=dict)
+class PipelineMetrics:
+    """Aggregated metrics for an entire pipeline."""
+    pipeline_id: str
+    total_tasks: int = 0
+    completed_tasks: int = 0
+    failed_tasks: int = 0
+    running_tasks: int = 0
+    pending_tasks: int = 0
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+    total_duration: Optional[float] = None
+    throughput: float = 0.0  # tasks per second
+    task_metrics: Dict[str, TaskMetric] = field(default_factory=dict)
 
 
 class MetricsCollector:
-    """Collects and aggregates metrics for pipeline execution."""
+    """Collects and manages pipeline execution metrics."""
     
-    def __init__(self, history_size: int = 1000):
-        self.history_size = history_size
-        self._task_metrics: Dict[str, List[PerformanceMetrics]] = defaultdict(list)
-        self._system_metrics: deque = deque(maxlen=history_size)
-        self._bottlenecks: List[Dict[str, Any]] = []
-        self._lock = threading.Lock()
-    
-    def record_task_metrics(self, task_name: str, metrics: PerformanceMetrics) -> None:
-        """Record performance metrics for a task."""
+    def __init__(self, max_history_size: int = 1000):
+        self.max_history_size = max_history_size
+        self._metrics: Dict[str, PipelineMetrics] = {}
+        self._history: deque = deque(maxlen=max_history_size)
+        self._lock = threading.RLock()
+        self._observers: List[callable] = []
+        
+    def register_observer(self, callback: callable) -> None:
+        """Register a callback to be notified of metric updates."""
         with self._lock:
-            self._task_metrics[task_name].append(metrics)
-            # Keep only recent metrics
-            if len(self._task_metrics[task_name]) > self.history_size:
-                self._task_metrics[task_name] = self._task_metrics[task_name][-self.history_size:]
+            self._observers.append(callback)
     
-    def record_system_metrics(self, metrics: SystemMetrics) -> None:
-        """Record system-level metrics."""
+    def unregister_observer(self, callback: callable) -> None:
+        """Unregister a metric update observer."""
         with self._lock:
-            self._system_metrics.append(metrics)
+            if callback in self._observers:
+                self._observers.remove(callback)
     
-    def get_task_statistics(self, task_name: str) -> Optional[Dict[str, float]]:
-        """Get statistical summary for a task."""
+    def _notify_observers(self, event_type: str, data: Dict[str, Any]) -> None:
+        """Notify all registered observers of metric updates."""
+        for observer in self._observers:
+            try:
+                observer(event_type, data)
+            except Exception as e:
+                # Log error but don't fail the collection process
+                print(f"Error notifying observer: {e}")
+    
+    def start_pipeline(self, pipeline_id: str, total_tasks: int) -> None:
+        """Record the start of a pipeline execution."""
         with self._lock:
-            if task_name not in self._task_metrics or not self._task_metrics[task_name]:
-                return None
+            metrics = PipelineMetrics(
+                pipeline_id=pipeline_id,
+                total_tasks=total_tasks,
+                pending_tasks=total_tasks,
+                start_time=time.time()
+            )
+            self._metrics[pipeline_id] = metrics
+            self._notify_observers('pipeline_started', {
+                'pipeline_id': pipeline_id,
+                'total_tasks': total_tasks
+            })
+    
+    def end_pipeline(self, pipeline_id: str) -> None:
+        """Record the completion of a pipeline execution."""
+        with self._lock:
+            if pipeline_id in self._metrics:
+                metrics = self._metrics[pipeline_id]
+                metrics.end_time = time.time()
+                if metrics.start_time:
+                    metrics.total_duration = metrics.end_time - metrics.start_time
+                    if metrics.total_duration > 0:
+                        metrics.throughput = metrics.completed_tasks / metrics.total_duration
+                
+                # Archive completed pipeline metrics
+                self._history.append(dict(metrics.__dict__))
+                self._notify_observers('pipeline_completed', {
+                    'pipeline_id': pipeline_id,
+                    'metrics': metrics
+                })
+    
+    def start_task(self, pipeline_id: str, task_id: str) -> None:
+        """Record the start of a task execution."""
+        with self._lock:
+            if pipeline_id not in self._metrics:
+                return
             
-            metrics_list = self._task_metrics[task_name]
-            execution_times = [m.execution_time for m in metrics_list]
-            error_rates = [m.error_rate for m in metrics_list]
-            retry_counts = [m.retry_count for m in metrics_list]
+            pipeline_metrics = self._metrics[pipeline_id]
+            task_metric = TaskMetric(
+                task_id=task_id,
+                status='running',
+                start_time=time.time()
+            )
+            pipeline_metrics.task_metrics[task_id] = task_metric
+            pipeline_metrics.running_tasks += 1
+            pipeline_metrics.pending_tasks = max(0, pipeline_metrics.pending_tasks - 1)
             
-            return {
-                "avg_execution_time": sum(execution_times) / len(execution_times),
-                "min_execution_time": min(execution_times),
-                "max_execution_time": max(execution_times),
-                "total_executions": len(metrics_list),
-                "avg_error_rate": sum(error_rates) / len(error_rates),
-                "total_retries": sum(retry_counts)
-            }
+            self._notify_observers('task_started', {
+                'pipeline_id': pipeline_id,
+                'task_id': task_id
+            })
     
-    def detect_bottlenecks(self, threshold_percentile: float = 95.0) -> List[Dict[str, Any]]:
-        """Detect performance bottlenecks in the pipeline."""
+    def complete_task(self, pipeline_id: str, task_id: str, 
+                     memory_usage: float = 0.0, cpu_usage: float = 0.0) -> None:
+        """Record the successful completion of a task."""
+        with self._lock:
+            if pipeline_id not in self._metrics:
+                return
+            
+            pipeline_metrics = self._metrics[pipeline_id]
+            if task_id not in pipeline_metrics.task_metrics:
+                return
+            
+            task_metric = pipeline_metrics.task_metrics[task_id]
+            task_metric.status = 'completed'
+            task_metric.end_time = time.time()
+            task_metric.memory_usage = memory_usage
+            task_metric.cpu_usage = cpu_usage
+            
+            if task_metric.start_time:
+                task_metric.duration = task_metric.end_time - task_metric.start_time
+            
+            pipeline_metrics.completed_tasks += 1
+            pipeline_metrics.running_tasks = max(0, pipeline_metrics.running_tasks - 1)
+            
+            self._notify_observers('task_completed', {
+                'pipeline_id': pipeline_id,
+                'task_id': task_id,
+                'duration': task_metric.duration
+            })
+    
+    def fail_task(self, pipeline_id: str, task_id: str, error_message: str,
+                  retry_count: int = 0) -> None:
+        """Record the failure of a task."""
+        with self._lock:
+            if pipeline_id not in self._metrics:
+                return
+            
+            pipeline_metrics = self._metrics[pipeline_id]
+            if task_id not in pipeline_metrics.task_metrics:
+                return
+            
+            task_metric = pipeline_metrics.task_metrics[task_id]
+            task_metric.status = 'failed'
+            task_metric.end_time = time.time()
+            task_metric.error_message = error_message
+            task_metric.retry_count = retry_count
+            
+            if task_metric.start_time:
+                task_metric.duration = task_metric.end_time - task_metric.start_time
+            
+            pipeline_metrics.failed_tasks += 1
+            pipeline_metrics.running_tasks = max(0, pipeline_metrics.running_tasks - 1)
+            
+            self._notify_observers('task_failed', {
+                'pipeline_id': pipeline_id,
+                'task_id': task_id,
+                'error': error_message,
+                'retry_count': retry_count
+            })
+    
+    def get_pipeline_metrics(self, pipeline_id: str) -> Optional[PipelineMetrics]:
+        """Get current metrics for a specific pipeline."""
+        with self._lock:
+            return self._metrics.get(pipeline_id)
+    
+    def get_all_metrics(self) -> Dict[str, PipelineMetrics]:
+        """Get metrics for all active pipelines."""
+        with self._lock:
+            return dict(self._metrics)
+    
+    def get_task_metrics(self, pipeline_id: str, task_id: str) -> Optional[TaskMetric]:
+        """Get metrics for a specific task."""
+        with self._lock:
+            pipeline_metrics = self._metrics.get(pipeline_id)
+            if pipeline_metrics:
+                return pipeline_metrics.task_metrics.get(task_id)
+            return None
+    
+    def get_bottlenecks(self, pipeline_id: str, threshold_seconds: float = 5.0) -> List[str]:
+        """Identify tasks that are taking longer than expected."""
         bottlenecks = []
-        
         with self._lock:
-            for task_name, metrics_list in self._task_metrics.items():
-                if len(metrics_list) < 5:  # Need minimum samples
-                    continue
-                
-                execution_times = [m.execution_time for m in metrics_list]
-                execution_times.sort()
-                
-                # Calculate percentile threshold
-                index = int(len(execution_times) * threshold_percentile / 100)
-                threshold_time = execution_times[min(index, len(execution_times) - 1)]
-                
-                # Check if recent executions exceed threshold
-                recent_metrics = metrics_list[-10:]  # Last 10 executions
-                slow_executions = [m for m in recent_metrics if m.execution_time > threshold_time]
-                
-                if len(slow_executions) >= len(recent_metrics) * 0.5:  # 50% of recent are slow
-                    bottlenecks.append({
-                        "task_name": task_name,
-                        "type": "slow_execution",
-                        "avg_time": sum(m.execution_time for m in slow_executions) / len(slow_executions),
-                        "threshold": threshold_time,
-                        "severity": "high" if len(slow_executions) == len(recent_metrics) else "medium"
-                    })
-                
-                # Check for high error rates
-                recent_error_rate = sum(m.error_rate for m in recent_metrics) / len(recent_metrics)
-                if recent_error_rate > 0.1:  # 10% error rate threshold
-                    bottlenecks.append({
-                        "task_name": task_name,
-                        "type": "high_error_rate",
-                        "error_rate": recent_error_rate,
-                        "severity": "high" if recent_error_rate > 0.25 else "medium"
-                    })
+            pipeline_metrics = self._metrics.get(pipeline_id)
+            if not pipeline_metrics:
+                return bottlenecks
+            
+            current_time = time.time()
+            for task_id, task_metric in pipeline_metrics.task_metrics.items():
+                if (task_metric.status == 'running' and 
+                    task_metric.start_time and 
+                    current_time - task_metric.start_time > threshold_seconds):
+                    bottlenecks.append(task_id)
         
-        self._bottlenecks = bottlenecks
         return bottlenecks
     
-    def get_pipeline_summary(self) -> Dict[str, Any]:
-        """Get overall pipeline performance summary."""
+    def clear_pipeline_metrics(self, pipeline_id: str) -> None:
+        """Clear metrics for a specific pipeline."""
         with self._lock:
-            total_tasks = len(self._task_metrics)
-            total_executions = sum(len(metrics) for metrics in self._task_metrics.values())
-            
-            if total_executions == 0:
-                return {"total_tasks": 0, "total_executions": 0}
-            
-            all_execution_times = []
-            total_errors = 0
-            total_retries = 0
-            
-            for metrics_list in self._task_metrics.values():
-                for metrics in metrics_list:
-                    all_execution_times.append(metrics.execution_time)
-                    total_errors += metrics.error_rate
-                    total_retries += metrics.retry_count
-            
-            return {
-                "total_tasks": total_tasks,
-                "total_executions": total_executions,
-                "avg_execution_time": sum(all_execution_times) / len(all_execution_times),
-                "total_errors": total_errors,
-                "total_retries": total_retries,
-                "bottlenecks_detected": len(self._bottlenecks)
-            }
+            if pipeline_id in self._metrics:
+                del self._metrics[pipeline_id]
     
-    def clear_metrics(self) -> None:
-        """Clear all collected metrics."""
+    def get_historical_metrics(self) -> List[Dict[str, Any]]:
+        """Get historical metrics for completed pipelines."""
         with self._lock:
-            self._task_metrics.clear()
-            self._system_metrics.clear()
-            self._bottlenecks.clear()
+            return list(self._history)
