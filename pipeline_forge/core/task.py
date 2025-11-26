@@ -1,180 +1,180 @@
-"""Enhanced task definition with improved state management."""
-
-from typing import Dict, List, Any, Optional, Callable
+import logging
+from typing import Dict, Any, Optional, List
 from dataclasses import dataclass, field
 from enum import Enum
+import time
 import uuid
+from .retry import RetryConfig
+from .circuit_breaker import CircuitBreaker, CircuitBreakerError
 
+logger = logging.getLogger(__name__)
 
 class TaskStatus(Enum):
-    """Task execution status enumeration."""
     PENDING = "pending"
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
-    RETRYING = "retrying"
     SKIPPED = "skipped"
-
-
-class TaskPriority(Enum):
-    """Task priority levels."""
-    LOW = 1
-    NORMAL = 2
-    HIGH = 3
-    CRITICAL = 4
-
+    RETRY = "retry"
 
 @dataclass
-class TaskConfig:
-    """Simplified task configuration."""
-    name: str
-    plugin_type: str
-    parameters: Dict[str, Any] = field(default_factory=dict)
-    dependencies: List[str] = field(default_factory=list)
-    timeout: Optional[int] = None
-    priority: TaskPriority = TaskPriority.NORMAL
-    retry_count: int = 3
-    allow_failure: bool = False
-
-
-@dataclass
-class TaskExecution:
-    """Task execution state and metadata."""
+class TaskResult:
+    """Result of task execution"""
     task_id: str
-    status: TaskStatus = TaskStatus.PENDING
-    start_time: Optional[float] = None
-    end_time: Optional[float] = None
-    duration: Optional[float] = None
-    attempts: int = 0
-    max_attempts: int = 3
-    last_error: Optional[str] = None
-    result: Any = None
-    metrics: Dict[str, Any] = field(default_factory=dict)
-
+    status: TaskStatus
+    output: Optional[Any] = None
+    error: Optional[str] = None
+    execution_time: Optional[float] = None
+    retry_count: int = 0
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
 class Task:
-    """Enhanced task with simplified state management."""
+    """Represents a single task in the pipeline"""
     
-    def __init__(self, task_config: TaskConfig):
-        self.id = str(uuid.uuid4())
-        self.config = task_config
-        self.execution = TaskExecution(task_id=self.id, max_attempts=task_config.retry_count)
+    def __init__(self, task_id: str, name: str, command: str, 
+                 dependencies: List[str] = None, 
+                 retry_config: RetryConfig = None,
+                 circuit_breaker_config: dict = None,
+                 metadata: Dict[str, Any] = None):
+        self.task_id = task_id
+        self.name = name
+        self.command = command
+        self.dependencies = dependencies or []
+        self.retry_config = retry_config
+        self.metadata = metadata or {}
+        self.status = TaskStatus.PENDING
+        self.result = None
+        self.created_at = time.time()
         
-        # Validation
-        self._validate_config()
+        # Initialize circuit breaker if configured
+        self.circuit_breaker = None
+        if circuit_breaker_config:
+            self.circuit_breaker = CircuitBreaker(
+                failure_threshold=circuit_breaker_config.get('failure_threshold', 5),
+                timeout=circuit_breaker_config.get('timeout', 60),
+                expected_exception=Exception
+            )
+            logger.info(f"Circuit breaker enabled for task {self.task_id}")
     
-    def _validate_config(self):
-        """Validate task configuration."""
-        if not self.config.name:
-            raise ValueError("Task name cannot be empty")
+    def execute(self, context: Dict[str, Any] = None) -> TaskResult:
+        """Execute the task with circuit breaker protection"""
+        context = context or {}
+        start_time = time.time()
         
-        if not self.config.plugin_type:
-            raise ValueError("Task plugin_type cannot be empty")
+        try:
+            self.status = TaskStatus.RUNNING
+            logger.info(f"Executing task: {self.task_id} ({self.name})")
+            
+            if self.circuit_breaker:
+                output = self.circuit_breaker.call(self._run_command, context)
+            else:
+                output = self._run_command(context)
+            
+            execution_time = time.time() - start_time
+            self.status = TaskStatus.COMPLETED
+            
+            self.result = TaskResult(
+                task_id=self.task_id,
+                status=self.status,
+                output=output,
+                execution_time=execution_time,
+                metadata=self._get_execution_metadata()
+            )
+            
+            logger.info(f"Task {self.task_id} completed in {execution_time:.2f}s")
+            return self.result
+            
+        except CircuitBreakerError as e:
+            execution_time = time.time() - start_time
+            self.status = TaskStatus.FAILED
+            error_msg = f"Circuit breaker open: {str(e)}"
+            
+            self.result = TaskResult(
+                task_id=self.task_id,
+                status=self.status,
+                error=error_msg,
+                execution_time=execution_time,
+                metadata=self._get_execution_metadata()
+            )
+            
+            logger.error(f"Task {self.task_id} failed due to circuit breaker: {error_msg}")
+            return self.result
+            
+        except Exception as e:
+            execution_time = time.time() - start_time
+            self.status = TaskStatus.FAILED
+            error_msg = str(e)
+            
+            self.result = TaskResult(
+                task_id=self.task_id,
+                status=self.status,
+                error=error_msg,
+                execution_time=execution_time,
+                metadata=self._get_execution_metadata()
+            )
+            
+            logger.error(f"Task {self.task_id} failed: {error_msg}")
+            return self.result
+    
+    def _run_command(self, context: Dict[str, Any]) -> Any:
+        """Execute the actual task command"""
+        # Simulate command execution
+        # In real implementation, this would execute shell commands, scripts, etc.
+        import subprocess
+        import json
         
-        if self.config.retry_count < 0:
-            raise ValueError("Retry count cannot be negative")
+        # Replace context variables in command
+        resolved_command = self.command
+        for key, value in context.items():
+            resolved_command = resolved_command.replace(f"${{{key}}}", str(value))
+        
+        logger.debug(f"Executing command: {resolved_command}")
+        
+        try:
+            result = subprocess.run(
+                resolved_command,
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=300  # 5 minute timeout
+            )
+            
+            if result.returncode != 0:
+                raise Exception(f"Command failed with exit code {result.returncode}: {result.stderr}")
+            
+            return result.stdout.strip() if result.stdout else None
+            
+        except subprocess.TimeoutExpired:
+            raise Exception("Task execution timed out")
+    
+    def _get_execution_metadata(self) -> Dict[str, Any]:
+        """Get metadata about task execution"""
+        metadata = {
+            "task_name": self.name,
+            "dependencies": self.dependencies,
+            "created_at": self.created_at,
+            "executed_at": time.time()
+        }
+        
+        if self.circuit_breaker:
+            metadata["circuit_breaker"] = self.circuit_breaker.get_metrics()
+        
+        metadata.update(self.metadata)
+        return metadata
     
     def can_execute(self, completed_tasks: set) -> bool:
-        """Check if task dependencies are satisfied."""
-        return all(dep in completed_tasks for dep in self.config.dependencies)
+        """Check if task can be executed based on dependencies"""
+        return all(dep in completed_tasks for dep in self.dependencies)
     
-    def should_retry(self) -> bool:
-        """Determine if task should be retried."""
-        return (
-            self.execution.status == TaskStatus.FAILED and
-            self.execution.attempts < self.execution.max_attempts and
-            not self.config.allow_failure
-        )
-    
-    def start_execution(self):
-        """Mark task as started."""
-        import time
-        self.execution.status = TaskStatus.RUNNING
-        self.execution.start_time = time.time()
-        self.execution.attempts += 1
-    
-    def complete_execution(self, result: Any = None, metrics: Dict[str, Any] = None):
-        """Mark task as completed successfully."""
-        import time
-        self.execution.status = TaskStatus.COMPLETED
-        self.execution.end_time = time.time()
-        if self.execution.start_time:
-            self.execution.duration = self.execution.end_time - self.execution.start_time
-        self.execution.result = result
-        if metrics:
-            self.execution.metrics.update(metrics)
-    
-    def fail_execution(self, error: str, metrics: Dict[str, Any] = None):
-        """Mark task as failed."""
-        import time
-        self.execution.status = TaskStatus.FAILED
-        self.execution.end_time = time.time()
-        if self.execution.start_time:
-            self.execution.duration = self.execution.end_time - self.execution.start_time
-        self.execution.last_error = error
-        if metrics:
-            self.execution.metrics.update(metrics)
-    
-    def get_summary(self) -> Dict[str, Any]:
-        """Get task execution summary."""
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert task to dictionary representation"""
         return {
-            'id': self.id,
-            'name': self.config.name,
-            'plugin_type': self.config.plugin_type,
-            'status': self.execution.status.value,
-            'priority': self.config.priority.value,
-            'duration': self.execution.duration,
-            'attempts': self.execution.attempts,
-            'dependencies': self.config.dependencies,
-            'has_result': self.execution.result is not None,
-            'last_error': self.execution.last_error
+            "task_id": self.task_id,
+            "name": self.name,
+            "command": self.command,
+            "dependencies": self.dependencies,
+            "status": self.status.value,
+            "metadata": self.metadata,
+            "created_at": self.created_at,
+            "result": self.result.metadata if self.result else None
         }
-    
-    def __str__(self) -> str:
-        return f"Task(name='{self.config.name}', status={self.execution.status.value})"
-    
-    def __repr__(self) -> str:
-        return self.__str__()
-
-
-class TaskBuilder:
-    """Builder pattern for creating tasks with validation."""
-    
-    def __init__(self):
-        self._config = TaskConfig(name="", plugin_type="")
-    
-    def name(self, name: str) -> 'TaskBuilder':
-        self._config.name = name
-        return self
-    
-    def plugin_type(self, plugin_type: str) -> 'TaskBuilder':
-        self._config.plugin_type = plugin_type
-        return self
-    
-    def parameters(self, **kwargs) -> 'TaskBuilder':
-        self._config.parameters.update(kwargs)
-        return self
-    
-    def dependencies(self, *deps: str) -> 'TaskBuilder':
-        self._config.dependencies.extend(deps)
-        return self
-    
-    def timeout(self, seconds: int) -> 'TaskBuilder':
-        self._config.timeout = seconds
-        return self
-    
-    def priority(self, priority: TaskPriority) -> 'TaskBuilder':
-        self._config.priority = priority
-        return self
-    
-    def retry_count(self, count: int) -> 'TaskBuilder':
-        self._config.retry_count = count
-        return self
-    
-    def allow_failure(self, allow: bool = True) -> 'TaskBuilder':
-        self._config.allow_failure = allow
-        return self
-    
-    def build(self) -> Task:
-        """Build and validate the task."""
-        return Task(self._config)
