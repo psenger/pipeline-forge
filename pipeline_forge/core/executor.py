@@ -1,306 +1,194 @@
+"""Enhanced pipeline executor with dependency injection and performance optimizations."""
+
 import asyncio
 import logging
-from typing import Dict, List, Optional, Any
-from concurrent.futures import ThreadPoolExecutor, Future
-import threading
+from typing import Dict, List, Any, Optional, Set
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
+from dataclasses import dataclass
 
-from .pipeline import Pipeline
 from .task import Task
 from .dependency_resolver import DependencyResolver
-from .retry import RetryHandler
+from .retry import RetryMechanism
 from .circuit_breaker import CircuitBreaker
+from ..plugins.registry import PluginRegistry
+from ..dashboard.metrics_collector import MetricsCollector
 
 
-logger = logging.getLogger(__name__)
-
-
-class ExecutorError(Exception):
-    """Base exception for executor errors."""
-    pass
-
-
-class TaskExecutionError(ExecutorError):
-    """Exception raised when task execution fails."""
-    def __init__(self, task_id: str, original_error: Exception):
-        self.task_id = task_id
-        self.original_error = original_error
-        super().__init__(f"Task {task_id} failed: {original_error}")
+@dataclass
+class ExecutionContext:
+    """Simplified execution context for dependency injection."""
+    task_id: str
+    pipeline_id: str
+    retry_mechanism: RetryMechanism
+    circuit_breaker: CircuitBreaker
+    metrics_collector: MetricsCollector
+    plugin_registry: PluginRegistry
+    shared_state: Dict[str, Any]
 
 
 class PipelineExecutor:
-    """Executes pipeline tasks with dependency resolution and monitoring."""
+    """Optimized pipeline executor with simplified dependency management."""
     
-    def __init__(self, max_workers: int = 4, enable_profiling: bool = False):
+    def __init__(self, max_workers: int = 4, enable_profiling: bool = True):
         self.max_workers = max_workers
         self.enable_profiling = enable_profiling
-        self._thread_pool = ThreadPoolExecutor(max_workers=max_workers)
-        self._running_tasks: Dict[str, Future] = {}
-        self._completed_tasks: Dict[str, Any] = {}
-        self._failed_tasks: Dict[str, Exception] = {}
-        self._task_results: Dict[str, Any] = {}
-        self._lock = threading.RLock()
-        self._metrics_observers: List[callable] = []
+        self.logger = logging.getLogger(__name__)
+        self.thread_pool = ThreadPoolExecutor(max_workers=max_workers)
         
-        # Retry and circuit breaker components
-        self._retry_handler = RetryHandler()
-        self._circuit_breakers: Dict[str, CircuitBreaker] = {}
+        # Centralized dependencies
+        self._retry_mechanism = RetryMechanism()
+        self._circuit_breaker = CircuitBreaker()
+        self._metrics_collector = MetricsCollector()
+        self._plugin_registry = PluginRegistry()
+        
+        # Performance tracking
+        self._execution_stats = {
+            'tasks_completed': 0,
+            'total_execution_time': 0.0,
+            'avg_task_duration': 0.0
+        }
     
-    def register_metrics_observer(self, observer: callable) -> None:
-        """Register an observer for execution metrics."""
-        with self._lock:
-            self._metrics_observers.append(observer)
+    def _create_execution_context(self, task_id: str, pipeline_id: str, 
+                                 shared_state: Dict[str, Any]) -> ExecutionContext:
+        """Factory method for creating execution contexts."""
+        return ExecutionContext(
+            task_id=task_id,
+            pipeline_id=pipeline_id,
+            retry_mechanism=self._retry_mechanism,
+            circuit_breaker=self._circuit_breaker,
+            metrics_collector=self._metrics_collector,
+            plugin_registry=self._plugin_registry,
+            shared_state=shared_state
+        )
     
-    def _notify_metrics(self, event_type: str, **kwargs) -> None:
-        """Notify metrics observers of execution events."""
-        for observer in self._metrics_observers:
-            try:
-                observer(event_type, kwargs)
-            except Exception as e:
-                logger.warning(f"Error notifying metrics observer: {e}")
-    
-    def _get_circuit_breaker(self, task_id: str) -> CircuitBreaker:
-        """Get or create circuit breaker for task."""
-        if task_id not in self._circuit_breakers:
-            self._circuit_breakers[task_id] = CircuitBreaker(
-                failure_threshold=3,
-                timeout=30.0
-            )
-        return self._circuit_breakers[task_id]
-    
-    def _execute_single_task(self, task: Task, pipeline_context: Dict[str, Any]) -> Any:
-        """Execute a single task with error handling and metrics."""
-        task_id = task.id
+    async def execute_pipeline(self, pipeline_config: Dict[str, Any]) -> Dict[str, Any]:
+        """Execute pipeline with optimized task scheduling."""
         start_time = time.time()
+        pipeline_id = pipeline_config.get('id', 'unknown')
+        
+        try:
+            # Resolve dependencies once
+            resolver = DependencyResolver()
+            execution_order = resolver.resolve(pipeline_config['tasks'])
+            
+            # Shared state for inter-task communication
+            shared_state = {'pipeline_start_time': start_time}
+            
+            # Execute tasks in batches for better parallelism
+            results = await self._execute_task_batches(
+                execution_order, pipeline_id, shared_state
+            )
+            
+            # Update performance statistics
+            execution_time = time.time() - start_time
+            self._update_execution_stats(execution_time)
+            
+            self.logger.info(
+                f"Pipeline '{pipeline_id}' completed in {execution_time:.2f}s"
+            )
+            
+            return {
+                'status': 'completed',
+                'pipeline_id': pipeline_id,
+                'execution_time': execution_time,
+                'results': results,
+                'stats': self._execution_stats.copy()
+            }
+            
+        except Exception as e:
+            self.logger.error(f"Pipeline '{pipeline_id}' failed: {e}")
+            return {
+                'status': 'failed',
+                'pipeline_id': pipeline_id,
+                'error': str(e),
+                'execution_time': time.time() - start_time
+            }
+    
+    async def _execute_task_batches(self, execution_order: List[List[str]], 
+                                   pipeline_id: str, 
+                                   shared_state: Dict[str, Any]) -> Dict[str, Any]:
+        """Execute tasks in dependency-resolved batches."""
+        all_results = {}
+        
+        for batch_idx, task_batch in enumerate(execution_order):
+            self.logger.debug(f"Executing batch {batch_idx + 1} with {len(task_batch)} tasks")
+            
+            # Execute all tasks in current batch concurrently
+            batch_futures = []
+            for task_id in task_batch:
+                context = self._create_execution_context(task_id, pipeline_id, shared_state)
+                future = asyncio.create_task(self._execute_single_task(task_id, context))
+                batch_futures.append((task_id, future))
+            
+            # Wait for all tasks in batch to complete
+            batch_results = {}
+            for task_id, future in batch_futures:
+                try:
+                    result = await future
+                    batch_results[task_id] = result
+                    # Update shared state with task results
+                    shared_state[f'task_{task_id}_result'] = result
+                except Exception as e:
+                    self.logger.error(f"Task '{task_id}' failed: {e}")
+                    batch_results[task_id] = {'status': 'failed', 'error': str(e)}
+            
+            all_results.update(batch_results)
+        
+        return all_results
+    
+    async def _execute_single_task(self, task_id: str, context: ExecutionContext) -> Any:
+        """Execute a single task with all necessary context."""
+        task_start = time.time()
         
         try:
             # Check circuit breaker
-            circuit_breaker = self._get_circuit_breaker(task_id)
-            if not circuit_breaker.can_execute():
-                raise ExecutorError(f"Circuit breaker open for task {task_id}")
+            if context.circuit_breaker.is_open():
+                raise Exception(f"Circuit breaker open for task '{task_id}'")
             
-            # Notify start
-            self._notify_metrics('task_started', 
-                               pipeline_id=pipeline_context.get('pipeline_id'),
-                               task_id=task_id)
+            # Get task plugin
+            plugin = context.plugin_registry.get_plugin(task_id)
+            if not plugin:
+                raise Exception(f"No plugin found for task '{task_id}'")
             
-            # Execute with retry logic
-            def execute_func():
-                return task.execute(pipeline_context, self._task_results)
-            
-            result = self._retry_handler.execute_with_retry(
-                func=execute_func,
-                task_id=task_id
+            # Execute with retry mechanism
+            result = await context.retry_mechanism.execute_with_retry(
+                lambda: plugin.execute(context.shared_state)
             )
             
-            # Record success
-            circuit_breaker.record_success()
-            execution_time = time.time() - start_time
+            # Record success metrics
+            duration = time.time() - task_start
+            context.metrics_collector.record_task_success(task_id, duration)
+            context.circuit_breaker.record_success()
             
-            with self._lock:
-                self._completed_tasks[task_id] = result
-                self._task_results[task_id] = result
-            
-            # Notify completion
-            self._notify_metrics('task_completed',
-                               pipeline_id=pipeline_context.get('pipeline_id'),
-                               task_id=task_id,
-                               duration=execution_time)
-            
-            logger.info(f"Task {task_id} completed successfully in {execution_time:.2f}s")
+            self.logger.debug(f"Task '{task_id}' completed in {duration:.2f}s")
             return result
             
         except Exception as e:
-            # Record failure
-            circuit_breaker.record_failure()
-            execution_time = time.time() - start_time
-            
-            with self._lock:
-                self._failed_tasks[task_id] = e
-            
-            # Notify failure
-            self._notify_metrics('task_failed',
-                               pipeline_id=pipeline_context.get('pipeline_id'),
-                               task_id=task_id,
-                               error=str(e),
-                               duration=execution_time)
-            
-            logger.error(f"Task {task_id} failed after {execution_time:.2f}s: {e}")
-            raise TaskExecutionError(task_id, e)
+            duration = time.time() - task_start
+            context.metrics_collector.record_task_failure(task_id, duration, str(e))
+            context.circuit_breaker.record_failure()
+            raise e
     
-    def _can_execute_task(self, task: Task) -> bool:
-        """Check if a task's dependencies are satisfied."""
-        with self._lock:
-            for dep_id in task.dependencies:
-                if dep_id not in self._completed_tasks:
-                    return False
-            return True
+    def _update_execution_stats(self, execution_time: float):
+        """Update internal performance statistics."""
+        self._execution_stats['tasks_completed'] += 1
+        self._execution_stats['total_execution_time'] += execution_time
+        self._execution_stats['avg_task_duration'] = (
+            self._execution_stats['total_execution_time'] / 
+            self._execution_stats['tasks_completed']
+        )
     
-    def _get_ready_tasks(self, tasks: List[Task]) -> List[Task]:
-        """Get tasks that are ready to execute (dependencies satisfied)."""
-        ready_tasks = []
-        with self._lock:
-            for task in tasks:
-                if (task.id not in self._running_tasks and 
-                    task.id not in self._completed_tasks and 
-                    task.id not in self._failed_tasks and
-                    self._can_execute_task(task)):
-                    ready_tasks.append(task)
-        return ready_tasks
+    def get_performance_metrics(self) -> Dict[str, Any]:
+        """Get current performance metrics."""
+        return {
+            **self._execution_stats,
+            'circuit_breaker_state': self._circuit_breaker.get_state(),
+            'active_workers': self.max_workers,
+            'profiling_enabled': self.enable_profiling
+        }
     
-    async def execute_pipeline(self, pipeline: Pipeline, 
-                             context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Execute a complete pipeline with dependency resolution."""
-        if context is None:
-            context = {}
-        
-        pipeline_id = pipeline.id
-        context['pipeline_id'] = pipeline_id
-        
-        # Resolve dependencies
-        resolver = DependencyResolver()
-        try:
-            execution_order = resolver.resolve_dependencies(pipeline.tasks)
-        except Exception as e:
-            logger.error(f"Failed to resolve dependencies for pipeline {pipeline_id}: {e}")
-            raise ExecutorError(f"Dependency resolution failed: {e}")
-        
-        # Initialize state
-        with self._lock:
-            self._running_tasks.clear()
-            self._completed_tasks.clear()
-            self._failed_tasks.clear()
-            self._task_results.clear()
-        
-        # Notify pipeline start
-        total_tasks = len(pipeline.tasks)
-        self._notify_metrics('pipeline_started',
-                           pipeline_id=pipeline_id,
-                           total_tasks=total_tasks)
-        
-        logger.info(f"Starting pipeline {pipeline_id} with {total_tasks} tasks")
-        
-        try:
-            remaining_tasks = list(pipeline.tasks.values())
-            
-            while remaining_tasks:
-                # Get tasks ready for execution
-                ready_tasks = self._get_ready_tasks(remaining_tasks)
-                
-                if not ready_tasks:
-                    # Check if we're deadlocked
-                    with self._lock:
-                        if not self._running_tasks:
-                            failed_deps = []
-                            for task in remaining_tasks:
-                                for dep_id in task.dependencies:
-                                    if dep_id in self._failed_tasks:
-                                        failed_deps.append(dep_id)
-                            
-                            if failed_deps:
-                                error_msg = f"Pipeline deadlocked due to failed dependencies: {failed_deps}"
-                            else:
-                                error_msg = "Pipeline deadlocked - no tasks ready and none running"
-                            
-                            raise ExecutorError(error_msg)
-                    
-                    # Wait for running tasks to complete
-                    await asyncio.sleep(0.1)
-                    continue
-                
-                # Submit ready tasks for execution
-                for task in ready_tasks:
-                    if len(self._running_tasks) < self.max_workers:
-                        future = self._thread_pool.submit(
-                            self._execute_single_task,
-                            task,
-                            context
-                        )
-                        with self._lock:
-                            self._running_tasks[task.id] = future
-                        
-                        logger.debug(f"Submitted task {task.id} for execution")
-                    else:
-                        break  # Wait for worker slots to free up
-                
-                # Check for completed tasks
-                completed_task_ids = []
-                with self._lock:
-                    for task_id, future in list(self._running_tasks.items()):
-                        if future.done():
-                            completed_task_ids.append(task_id)
-                            try:
-                                future.result()  # This will raise if task failed
-                            except TaskExecutionError:
-                                pass  # Already handled in _execute_single_task
-                
-                # Remove completed tasks
-                with self._lock:
-                    for task_id in completed_task_ids:
-                        del self._running_tasks[task_id]
-                
-                # Remove completed/failed tasks from remaining list
-                remaining_tasks = [
-                    task for task in remaining_tasks
-                    if task.id not in self._completed_tasks and 
-                       task.id not in self._failed_tasks
-                ]
-                
-                # Small delay to prevent busy waiting
-                await asyncio.sleep(0.01)
-            
-            # Wait for any remaining running tasks
-            while self._running_tasks:
-                await asyncio.sleep(0.1)
-                completed_task_ids = []
-                with self._lock:
-                    for task_id, future in list(self._running_tasks.items()):
-                        if future.done():
-                            completed_task_ids.append(task_id)
-                            try:
-                                future.result()
-                            except TaskExecutionError:
-                                pass
-                
-                with self._lock:
-                    for task_id in completed_task_ids:
-                        del self._running_tasks[task_id]
-            
-            # Check final results
-            with self._lock:
-                if self._failed_tasks:
-                    failed_task_ids = list(self._failed_tasks.keys())
-                    raise ExecutorError(f"Pipeline failed - tasks failed: {failed_task_ids}")
-                
-                results = dict(self._task_results)
-            
-            # Notify pipeline completion
-            self._notify_metrics('pipeline_completed',
-                               pipeline_id=pipeline_id)
-            
-            logger.info(f"Pipeline {pipeline_id} completed successfully")
-            return results
-            
-        except Exception as e:
-            # Notify pipeline failure
-            self._notify_metrics('pipeline_failed',
-                               pipeline_id=pipeline_id,
-                               error=str(e))
-            
-            logger.error(f"Pipeline {pipeline_id} failed: {e}")
-            raise
-    
-    def get_execution_status(self) -> Dict[str, Any]:
-        """Get current execution status."""
-        with self._lock:
-            return {
-                'running_tasks': list(self._running_tasks.keys()),
-                'completed_tasks': list(self._completed_tasks.keys()),
-                'failed_tasks': list(self._failed_tasks.keys()),
-                'total_results': len(self._task_results)
-            }
-    
-    def shutdown(self) -> None:
-        """Shutdown the executor and cleanup resources."""
-        logger.info("Shutting down pipeline executor")
-        self._thread_pool.shutdown(wait=True)
+    def shutdown(self):
+        """Clean shutdown of executor resources."""
+        self.thread_pool.shutdown(wait=True)
+        self.logger.info("Pipeline executor shut down successfully")
