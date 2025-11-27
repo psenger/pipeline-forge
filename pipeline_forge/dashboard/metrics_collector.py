@@ -1,225 +1,208 @@
-import time
 import threading
+import time
+import weakref
 from collections import defaultdict, deque
-from typing import Dict, Any, List, Optional
-from dataclasses import dataclass, field
-
+from typing import Dict, List, Optional, Any, Callable
+from dataclasses import dataclass
+import gc
 
 @dataclass
-class TaskMetric:
-    """Represents metrics for a single task."""
+class MetricPoint:
+    """Single metric data point."""
+    timestamp: float
+    value: float
+    tags: Dict[str, str]
+
+@dataclass
+class TaskMetrics:
+    """Task execution metrics."""
     task_id: str
+    duration: float
     status: str
-    start_time: Optional[float] = None
-    end_time: Optional[float] = None
-    duration: Optional[float] = None
-    memory_usage: float = 0.0
-    cpu_usage: float = 0.0
-    error_message: Optional[str] = None
-    retry_count: int = 0
-
-
-@dataclass
-class PipelineMetrics:
-    """Aggregated metrics for an entire pipeline."""
-    pipeline_id: str
-    total_tasks: int = 0
-    completed_tasks: int = 0
-    failed_tasks: int = 0
-    running_tasks: int = 0
-    pending_tasks: int = 0
-    start_time: Optional[float] = None
-    end_time: Optional[float] = None
-    total_duration: Optional[float] = None
-    throughput: float = 0.0  # tasks per second
-    task_metrics: Dict[str, TaskMetric] = field(default_factory=dict)
-
+    memory_usage: float
+    cpu_usage: float
+    timestamp: float
 
 class MetricsCollector:
     """Collects and manages pipeline execution metrics."""
     
-    def __init__(self, max_history_size: int = 1000):
-        self.max_history_size = max_history_size
-        self._metrics: Dict[str, PipelineMetrics] = {}
-        self._history: deque = deque(maxlen=max_history_size)
+    def __init__(self, max_history: int = 1000, cleanup_interval: int = 300):
+        self.max_history = max_history
+        self.cleanup_interval = cleanup_interval
+        self._metrics: Dict[str, deque] = defaultdict(lambda: deque(maxlen=max_history))
+        self._task_metrics: Dict[str, List[TaskMetrics]] = defaultdict(list)
         self._lock = threading.RLock()
-        self._observers: List[callable] = []
+        self._cleanup_timer = None
+        self._active_tasks = weakref.WeakSet()
+        self._last_cleanup = time.time()
+        self._observers: List[Callable] = []
+        self._start_cleanup_timer()
+    
+    def _start_cleanup_timer(self):
+        """Start periodic cleanup timer."""
+        if self._cleanup_timer:
+            self._cleanup_timer.cancel()
         
-    def register_observer(self, callback: callable) -> None:
-        """Register a callback to be notified of metric updates."""
+        self._cleanup_timer = threading.Timer(
+            self.cleanup_interval, 
+            self._periodic_cleanup
+        )
+        self._cleanup_timer.daemon = True
+        self._cleanup_timer.start()
+    
+    def _periodic_cleanup(self):
+        """Perform periodic cleanup of old metrics."""
+        try:
+            with self._lock:
+                current_time = time.time()
+                cutoff_time = current_time - (self.cleanup_interval * 3)
+                
+                # Clean up old task metrics
+                for task_id in list(self._task_metrics.keys()):
+                    metrics_list = self._task_metrics[task_id]
+                    # Keep only recent metrics
+                    self._task_metrics[task_id] = [
+                        m for m in metrics_list 
+                        if m.timestamp > cutoff_time
+                    ]
+                    
+                    # Remove empty entries
+                    if not self._task_metrics[task_id]:
+                        del self._task_metrics[task_id]
+                
+                # Clean up metric points older than cutoff
+                for metric_name in list(self._metrics.keys()):
+                    metric_deque = self._metrics[metric_name]
+                    # Create new deque with only recent points
+                    new_deque = deque(
+                        (point for point in metric_deque 
+                         if point.timestamp > cutoff_time),
+                        maxlen=self.max_history
+                    )
+                    
+                    if new_deque:
+                        self._metrics[metric_name] = new_deque
+                    else:
+                        del self._metrics[metric_name]
+                
+                self._last_cleanup = current_time
+                
+                # Force garbage collection
+                gc.collect()
+                
+        except Exception as e:
+            # Log error but don't crash
+            print(f"Metrics cleanup error: {e}")
+        finally:
+            # Restart timer
+            self._start_cleanup_timer()
+    
+    def record_metric(self, name: str, value: float, tags: Optional[Dict[str, str]] = None):
+        """Record a metric data point."""
+        with self._lock:
+            point = MetricPoint(
+                timestamp=time.time(),
+                value=value,
+                tags=tags or {}
+            )
+            
+            self._metrics[name].append(point)
+            
+            # Notify observers
+            for observer in self._observers:
+                try:
+                    observer(name, point)
+                except Exception:
+                    # Remove failed observers
+                    self._observers.remove(observer)
+    
+    def record_task_metrics(self, task_id: str, duration: float, status: str, 
+                           memory_usage: float = 0.0, cpu_usage: float = 0.0):
+        """Record task execution metrics."""
+        with self._lock:
+            metrics = TaskMetrics(
+                task_id=task_id,
+                duration=duration,
+                status=status,
+                memory_usage=memory_usage,
+                cpu_usage=cpu_usage,
+                timestamp=time.time()
+            )
+            
+            task_metrics_list = self._task_metrics[task_id]
+            task_metrics_list.append(metrics)
+            
+            # Keep only recent metrics per task
+            if len(task_metrics_list) > 100:
+                self._task_metrics[task_id] = task_metrics_list[-50:]
+    
+    def get_metric_history(self, name: str, limit: Optional[int] = None) -> List[MetricPoint]:
+        """Get historical data for a metric."""
+        with self._lock:
+            if name not in self._metrics:
+                return []
+            
+            points = list(self._metrics[name])
+            if limit:
+                return points[-limit:]
+            return points
+    
+    def get_task_metrics(self, task_id: Optional[str] = None) -> Dict[str, List[TaskMetrics]]:
+        """Get task execution metrics."""
+        with self._lock:
+            if task_id:
+                return {task_id: self._task_metrics.get(task_id, [])}
+            return dict(self._task_metrics)
+    
+    def get_current_stats(self) -> Dict[str, Any]:
+        """Get current metrics statistics."""
+        with self._lock:
+            stats = {
+                'total_metrics': len(self._metrics),
+                'total_task_records': sum(len(metrics) for metrics in self._task_metrics.values()),
+                'active_tasks': len(self._active_tasks),
+                'last_cleanup': self._last_cleanup,
+                'memory_usage_mb': self._estimate_memory_usage()
+            }
+            return stats
+    
+    def _estimate_memory_usage(self) -> float:
+        """Estimate memory usage of stored metrics."""
+        # Rough estimation
+        total_points = sum(len(deque_obj) for deque_obj in self._metrics.values())
+        total_task_metrics = sum(len(metrics) for metrics in self._task_metrics.values())
+        
+        # Estimate bytes per point (rough calculation)
+        point_size = 100  # MetricPoint with tags
+        task_metric_size = 150  # TaskMetrics object
+        
+        total_bytes = (total_points * point_size) + (total_task_metrics * task_metric_size)
+        return total_bytes / (1024 * 1024)  # Convert to MB
+    
+    def add_observer(self, callback: Callable[[str, MetricPoint], None]):
+        """Add metric update observer."""
         with self._lock:
             self._observers.append(callback)
     
-    def unregister_observer(self, callback: callable) -> None:
-        """Unregister a metric update observer."""
+    def register_active_task(self, task_ref):
+        """Register an active task for tracking."""
         with self._lock:
-            if callback in self._observers:
-                self._observers.remove(callback)
+            self._active_tasks.add(task_ref)
     
-    def _notify_observers(self, event_type: str, data: Dict[str, Any]) -> None:
-        """Notify all registered observers of metric updates."""
-        for observer in self._observers:
-            try:
-                observer(event_type, data)
-            except Exception as e:
-                # Log error but don't fail the collection process
-                print(f"Error notifying observer: {e}")
-    
-    def start_pipeline(self, pipeline_id: str, total_tasks: int) -> None:
-        """Record the start of a pipeline execution."""
+    def clear_all_metrics(self):
+        """Clear all stored metrics (for testing/reset)."""
         with self._lock:
-            metrics = PipelineMetrics(
-                pipeline_id=pipeline_id,
-                total_tasks=total_tasks,
-                pending_tasks=total_tasks,
-                start_time=time.time()
-            )
-            self._metrics[pipeline_id] = metrics
-            self._notify_observers('pipeline_started', {
-                'pipeline_id': pipeline_id,
-                'total_tasks': total_tasks
-            })
+            self._metrics.clear()
+            self._task_metrics.clear()
+            self._active_tasks.clear()
+            gc.collect()
     
-    def end_pipeline(self, pipeline_id: str) -> None:
-        """Record the completion of a pipeline execution."""
+    def shutdown(self):
+        """Shutdown metrics collector and cleanup resources."""
         with self._lock:
-            if pipeline_id in self._metrics:
-                metrics = self._metrics[pipeline_id]
-                metrics.end_time = time.time()
-                if metrics.start_time:
-                    metrics.total_duration = metrics.end_time - metrics.start_time
-                    if metrics.total_duration > 0:
-                        metrics.throughput = metrics.completed_tasks / metrics.total_duration
-                
-                # Archive completed pipeline metrics
-                self._history.append(dict(metrics.__dict__))
-                self._notify_observers('pipeline_completed', {
-                    'pipeline_id': pipeline_id,
-                    'metrics': metrics
-                })
-    
-    def start_task(self, pipeline_id: str, task_id: str) -> None:
-        """Record the start of a task execution."""
-        with self._lock:
-            if pipeline_id not in self._metrics:
-                return
+            if self._cleanup_timer:
+                self._cleanup_timer.cancel()
+                self._cleanup_timer = None
             
-            pipeline_metrics = self._metrics[pipeline_id]
-            task_metric = TaskMetric(
-                task_id=task_id,
-                status='running',
-                start_time=time.time()
-            )
-            pipeline_metrics.task_metrics[task_id] = task_metric
-            pipeline_metrics.running_tasks += 1
-            pipeline_metrics.pending_tasks = max(0, pipeline_metrics.pending_tasks - 1)
-            
-            self._notify_observers('task_started', {
-                'pipeline_id': pipeline_id,
-                'task_id': task_id
-            })
-    
-    def complete_task(self, pipeline_id: str, task_id: str, 
-                     memory_usage: float = 0.0, cpu_usage: float = 0.0) -> None:
-        """Record the successful completion of a task."""
-        with self._lock:
-            if pipeline_id not in self._metrics:
-                return
-            
-            pipeline_metrics = self._metrics[pipeline_id]
-            if task_id not in pipeline_metrics.task_metrics:
-                return
-            
-            task_metric = pipeline_metrics.task_metrics[task_id]
-            task_metric.status = 'completed'
-            task_metric.end_time = time.time()
-            task_metric.memory_usage = memory_usage
-            task_metric.cpu_usage = cpu_usage
-            
-            if task_metric.start_time:
-                task_metric.duration = task_metric.end_time - task_metric.start_time
-            
-            pipeline_metrics.completed_tasks += 1
-            pipeline_metrics.running_tasks = max(0, pipeline_metrics.running_tasks - 1)
-            
-            self._notify_observers('task_completed', {
-                'pipeline_id': pipeline_id,
-                'task_id': task_id,
-                'duration': task_metric.duration
-            })
-    
-    def fail_task(self, pipeline_id: str, task_id: str, error_message: str,
-                  retry_count: int = 0) -> None:
-        """Record the failure of a task."""
-        with self._lock:
-            if pipeline_id not in self._metrics:
-                return
-            
-            pipeline_metrics = self._metrics[pipeline_id]
-            if task_id not in pipeline_metrics.task_metrics:
-                return
-            
-            task_metric = pipeline_metrics.task_metrics[task_id]
-            task_metric.status = 'failed'
-            task_metric.end_time = time.time()
-            task_metric.error_message = error_message
-            task_metric.retry_count = retry_count
-            
-            if task_metric.start_time:
-                task_metric.duration = task_metric.end_time - task_metric.start_time
-            
-            pipeline_metrics.failed_tasks += 1
-            pipeline_metrics.running_tasks = max(0, pipeline_metrics.running_tasks - 1)
-            
-            self._notify_observers('task_failed', {
-                'pipeline_id': pipeline_id,
-                'task_id': task_id,
-                'error': error_message,
-                'retry_count': retry_count
-            })
-    
-    def get_pipeline_metrics(self, pipeline_id: str) -> Optional[PipelineMetrics]:
-        """Get current metrics for a specific pipeline."""
-        with self._lock:
-            return self._metrics.get(pipeline_id)
-    
-    def get_all_metrics(self) -> Dict[str, PipelineMetrics]:
-        """Get metrics for all active pipelines."""
-        with self._lock:
-            return dict(self._metrics)
-    
-    def get_task_metrics(self, pipeline_id: str, task_id: str) -> Optional[TaskMetric]:
-        """Get metrics for a specific task."""
-        with self._lock:
-            pipeline_metrics = self._metrics.get(pipeline_id)
-            if pipeline_metrics:
-                return pipeline_metrics.task_metrics.get(task_id)
-            return None
-    
-    def get_bottlenecks(self, pipeline_id: str, threshold_seconds: float = 5.0) -> List[str]:
-        """Identify tasks that are taking longer than expected."""
-        bottlenecks = []
-        with self._lock:
-            pipeline_metrics = self._metrics.get(pipeline_id)
-            if not pipeline_metrics:
-                return bottlenecks
-            
-            current_time = time.time()
-            for task_id, task_metric in pipeline_metrics.task_metrics.items():
-                if (task_metric.status == 'running' and 
-                    task_metric.start_time and 
-                    current_time - task_metric.start_time > threshold_seconds):
-                    bottlenecks.append(task_id)
-        
-        return bottlenecks
-    
-    def clear_pipeline_metrics(self, pipeline_id: str) -> None:
-        """Clear metrics for a specific pipeline."""
-        with self._lock:
-            if pipeline_id in self._metrics:
-                del self._metrics[pipeline_id]
-    
-    def get_historical_metrics(self) -> List[Dict[str, Any]]:
-        """Get historical metrics for completed pipelines."""
-        with self._lock:
-            return list(self._history)
+            self.clear_all_metrics()
+            self._observers.clear()

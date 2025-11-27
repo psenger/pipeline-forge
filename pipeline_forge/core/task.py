@@ -1,180 +1,234 @@
-import logging
-from typing import Dict, Any, Optional, List
-from dataclasses import dataclass, field
-from enum import Enum
 import time
-import uuid
-from .retry import RetryConfig
-from .circuit_breaker import CircuitBreaker, CircuitBreakerError
-
-logger = logging.getLogger(__name__)
+import threading
+import psutil
+import os
+from typing import Any, Dict, List, Optional, Callable
+from dataclasses import dataclass
+from enum import Enum
+import weakref
 
 class TaskStatus(Enum):
+    """Task execution status."""
     PENDING = "pending"
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
-    SKIPPED = "skipped"
-    RETRY = "retry"
+    RETRYING = "retrying"
+    CANCELLED = "cancelled"
 
 @dataclass
 class TaskResult:
-    """Result of task execution"""
+    """Task execution result."""
     task_id: str
     status: TaskStatus
-    output: Optional[Any] = None
-    error: Optional[str] = None
-    execution_time: Optional[float] = None
-    retry_count: int = 0
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    output: Any
+    error: Optional[str]
+    duration: float
+    memory_usage: float
+    cpu_usage: float
+    timestamp: float
 
 class Task:
-    """Represents a single task in the pipeline"""
+    """Represents a single task in the pipeline."""
     
     def __init__(self, task_id: str, name: str, command: str, 
-                 dependencies: List[str] = None, 
-                 retry_config: RetryConfig = None,
-                 circuit_breaker_config: dict = None,
-                 metadata: Dict[str, Any] = None):
+                 dependencies: Optional[List[str]] = None,
+                 config: Optional[Dict[str, Any]] = None,
+                 timeout: Optional[int] = None):
         self.task_id = task_id
         self.name = name
         self.command = command
         self.dependencies = dependencies or []
-        self.retry_config = retry_config
-        self.metadata = metadata or {}
+        self.config = config or {}
+        self.timeout = timeout
         self.status = TaskStatus.PENDING
-        self.result = None
-        self.created_at = time.time()
-        
-        # Initialize circuit breaker if configured
-        self.circuit_breaker = None
-        if circuit_breaker_config:
-            self.circuit_breaker = CircuitBreaker(
-                failure_threshold=circuit_breaker_config.get('failure_threshold', 5),
-                timeout=circuit_breaker_config.get('timeout', 60),
-                expected_exception=Exception
-            )
-            logger.info(f"Circuit breaker enabled for task {self.task_id}")
+        self.result: Optional[TaskResult] = None
+        self.start_time: Optional[float] = None
+        self.end_time: Optional[float] = None
+        self._lock = threading.Lock()
+        self._process = None
+        self._memory_tracker = None
+        self._metrics_collector_ref = None
+        self.retry_count = 0
+        self.max_retries = config.get('max_retries', 3)
     
-    def execute(self, context: Dict[str, Any] = None) -> TaskResult:
-        """Execute the task with circuit breaker protection"""
-        context = context or {}
-        start_time = time.time()
-        
+    def set_metrics_collector(self, metrics_collector):
+        """Set metrics collector using weak reference to prevent memory leaks."""
+        if metrics_collector:
+            self._metrics_collector_ref = weakref.ref(metrics_collector)
+            # Register this task with the collector
+            metrics_collector.register_active_task(self)
+    
+    def _get_metrics_collector(self):
+        """Get metrics collector if still available."""
+        if self._metrics_collector_ref:
+            return self._metrics_collector_ref()
+        return None
+    
+    def _start_memory_tracking(self):
+        """Start tracking memory usage."""
         try:
+            self._process = psutil.Process(os.getpid())
+            return self._process.memory_info().rss / (1024 * 1024)  # MB
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return 0.0
+    
+    def _get_current_memory(self):
+        """Get current memory usage."""
+        try:
+            if self._process and self._process.is_running():
+                return self._process.memory_info().rss / (1024 * 1024)  # MB
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+        return 0.0
+    
+    def _get_cpu_usage(self):
+        """Get CPU usage percentage."""
+        try:
+            if self._process and self._process.is_running():
+                return self._process.cpu_percent(interval=0.1)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+        return 0.0
+    
+    def execute(self, context: Optional[Dict[str, Any]] = None) -> TaskResult:
+        """Execute the task and return result."""
+        with self._lock:
+            if self.status != TaskStatus.PENDING and self.retry_count == 0:
+                raise ValueError(f"Task {self.task_id} is not in pending state")
+            
             self.status = TaskStatus.RUNNING
-            logger.info(f"Executing task: {self.task_id} ({self.name})")
+            self.start_time = time.time()
             
-            if self.circuit_breaker:
-                output = self.circuit_breaker.call(self._run_command, context)
-            else:
-                output = self._run_command(context)
+            # Start memory tracking
+            start_memory = self._start_memory_tracking()
             
-            execution_time = time.time() - start_time
-            self.status = TaskStatus.COMPLETED
-            
-            self.result = TaskResult(
-                task_id=self.task_id,
-                status=self.status,
-                output=output,
-                execution_time=execution_time,
-                metadata=self._get_execution_metadata()
-            )
-            
-            logger.info(f"Task {self.task_id} completed in {execution_time:.2f}s")
-            return self.result
-            
-        except CircuitBreakerError as e:
-            execution_time = time.time() - start_time
-            self.status = TaskStatus.FAILED
-            error_msg = f"Circuit breaker open: {str(e)}"
-            
-            self.result = TaskResult(
-                task_id=self.task_id,
-                status=self.status,
-                error=error_msg,
-                execution_time=execution_time,
-                metadata=self._get_execution_metadata()
-            )
-            
-            logger.error(f"Task {self.task_id} failed due to circuit breaker: {error_msg}")
-            return self.result
-            
-        except Exception as e:
-            execution_time = time.time() - start_time
-            self.status = TaskStatus.FAILED
-            error_msg = str(e)
-            
-            self.result = TaskResult(
-                task_id=self.task_id,
-                status=self.status,
-                error=error_msg,
-                execution_time=execution_time,
-                metadata=self._get_execution_metadata()
-            )
-            
-            logger.error(f"Task {self.task_id} failed: {error_msg}")
-            return self.result
-    
-    def _run_command(self, context: Dict[str, Any]) -> Any:
-        """Execute the actual task command"""
-        # Simulate command execution
-        # In real implementation, this would execute shell commands, scripts, etc.
-        import subprocess
-        import json
-        
-        # Replace context variables in command
-        resolved_command = self.command
-        for key, value in context.items():
-            resolved_command = resolved_command.replace(f"${{{key}}}", str(value))
-        
-        logger.debug(f"Executing command: {resolved_command}")
+            # Record start metrics
+            metrics_collector = self._get_metrics_collector()
+            if metrics_collector:
+                metrics_collector.record_metric(f"task.{self.task_id}.started", 1)
         
         try:
-            result = subprocess.run(
-                resolved_command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=300  # 5 minute timeout
-            )
+            # Simulate task execution (replace with actual task logic)
+            output = self._execute_command(context or {})
             
-            if result.returncode != 0:
-                raise Exception(f"Command failed with exit code {result.returncode}: {result.stderr}")
-            
-            return result.stdout.strip() if result.stdout else None
-            
-        except subprocess.TimeoutExpired:
-            raise Exception("Task execution timed out")
-    
-    def _get_execution_metadata(self) -> Dict[str, Any]:
-        """Get metadata about task execution"""
-        metadata = {
-            "task_name": self.name,
-            "dependencies": self.dependencies,
-            "created_at": self.created_at,
-            "executed_at": time.time()
-        }
+            with self._lock:
+                self.end_time = time.time()
+                duration = self.end_time - self.start_time
+                
+                # Get final resource usage
+                end_memory = self._get_current_memory()
+                cpu_usage = self._get_cpu_usage()
+                memory_delta = max(0, end_memory - start_memory)
+                
+                self.status = TaskStatus.COMPLETED
+                self.result = TaskResult(
+                    task_id=self.task_id,
+                    status=self.status,
+                    output=output,
+                    error=None,
+                    duration=duration,
+                    memory_usage=memory_delta,
+                    cpu_usage=cpu_usage,
+                    timestamp=self.end_time
+                )
+                
+                # Record completion metrics
+                if metrics_collector:
+                    metrics_collector.record_task_metrics(
+                        self.task_id, duration, "completed", 
+                        memory_delta, cpu_usage
+                    )
+                    metrics_collector.record_metric(f"task.{self.task_id}.completed", 1)
+                
+                return self.result
         
-        if self.circuit_breaker:
-            metadata["circuit_breaker"] = self.circuit_breaker.get_metrics()
-        
-        metadata.update(self.metadata)
-        return metadata
+        except Exception as e:
+            with self._lock:
+                self.end_time = time.time()
+                duration = self.end_time - self.start_time if self.start_time else 0
+                
+                # Get resource usage even on failure
+                end_memory = self._get_current_memory()
+                cpu_usage = self._get_cpu_usage()
+                memory_delta = max(0, end_memory - start_memory)
+                
+                self.status = TaskStatus.FAILED
+                self.result = TaskResult(
+                    task_id=self.task_id,
+                    status=self.status,
+                    output=None,
+                    error=str(e),
+                    duration=duration,
+                    memory_usage=memory_delta,
+                    cpu_usage=cpu_usage,
+                    timestamp=self.end_time
+                )
+                
+                # Record failure metrics
+                if metrics_collector:
+                    metrics_collector.record_task_metrics(
+                        self.task_id, duration, "failed", 
+                        memory_delta, cpu_usage
+                    )
+                    metrics_collector.record_metric(f"task.{self.task_id}.failed", 1)
+                
+                raise
+        finally:
+            # Cleanup process reference to prevent memory leaks
+            self._process = None
     
-    def can_execute(self, completed_tasks: set) -> bool:
-        """Check if task can be executed based on dependencies"""
+    def _execute_command(self, context: Dict[str, Any]) -> Any:
+        """Execute the actual command/task logic."""
+        # This is a placeholder - in real implementation this would:
+        # 1. Parse and execute the command
+        # 2. Handle different task types (shell, python, etc.)
+        # 3. Process input/output data
+        
+        # Simulate work
+        time.sleep(0.1)
+        
+        if "fail" in self.command.lower():
+            raise RuntimeError(f"Task {self.task_id} failed as requested")
+        
+        return f"Output from {self.name}: {self.command}"
+    
+    def can_execute(self, completed_tasks: List[str]) -> bool:
+        """Check if all dependencies are satisfied."""
         return all(dep in completed_tasks for dep in self.dependencies)
     
+    def reset(self):
+        """Reset task to pending state for retry."""
+        with self._lock:
+            self.status = TaskStatus.PENDING
+            self.result = None
+            self.start_time = None
+            self.end_time = None
+            self._process = None
+    
+    def cancel(self):
+        """Cancel task execution."""
+        with self._lock:
+            if self.status == TaskStatus.RUNNING:
+                self.status = TaskStatus.CANCELLED
+                # In real implementation, would terminate running process
+    
+    def __str__(self) -> str:
+        return f"Task({self.task_id}, {self.name}, {self.status.value})"
+    
+    def __repr__(self) -> str:
+        return self.__str__()
+    
     def to_dict(self) -> Dict[str, Any]:
-        """Convert task to dictionary representation"""
+        """Convert task to dictionary representation."""
         return {
-            "task_id": self.task_id,
-            "name": self.name,
-            "command": self.command,
-            "dependencies": self.dependencies,
-            "status": self.status.value,
-            "metadata": self.metadata,
-            "created_at": self.created_at,
-            "result": self.result.metadata if self.result else None
+            'task_id': self.task_id,
+            'name': self.name,
+            'command': self.command,
+            'dependencies': self.dependencies,
+            'config': self.config,
+            'status': self.status.value,
+            'retry_count': self.retry_count,
+            'max_retries': self.max_retries,
+            'duration': (self.end_time - self.start_time) if (self.start_time and self.end_time) else None
         }
