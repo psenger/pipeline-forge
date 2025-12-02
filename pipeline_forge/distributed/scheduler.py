@@ -1,219 +1,276 @@
-"""
-Work stealing scheduler for distributed task execution.
+defmodule PipelineForge.Distributed.Scheduler do
+  @moduledoc """
+  Enhanced distributed scheduler with improved work stealing algorithm.
+  Coordinates task distribution across multiple nodes with fault tolerance.
+  """
 
-Implements a work-stealing algorithm to balance load across execution nodes
-and ensure optimal resource utilization in distributed environments.
-"""
+  use GenServer
+  require Logger
+  alias PipelineForge.Distributed.{Node, WorkQueue}
 
-import asyncio
-import logging
-import time
-from collections import deque
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Any
-from uuid import uuid4
+  defstruct [
+    :nodes,
+    :load_balancer,
+    :steal_threshold,
+    :steal_attempts,
+    :backoff_timer
+  ]
 
-from ..core.task import Task
+  @steal_threshold 2
+  @max_steal_attempts 3
+  @backoff_base_ms 100
 
+  # Client API
 
-@dataclass
-class TaskItem:
-    """Wrapper for tasks in the scheduler queue."""
-    task: Task
-    priority: int = 0
-    enqueued_at: float = field(default_factory=time.time)
-    attempts: int = 0
-    node_id: Optional[str] = None
+  def start_link(opts \\ []) do
+    GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  end
 
+  def add_node(node_config) do
+    GenServer.call(__MODULE__, {:add_node, node_config})
+  end
 
-class WorkStealingScheduler:
-    """Work-stealing scheduler for distributed task execution."""
+  def remove_node(node_id) do
+    GenServer.call(__MODULE__, {:remove_node, node_id})
+  end
+
+  def schedule_task(task) do
+    GenServer.call(__MODULE__, {:schedule_task, task})
+  end
+
+  def get_cluster_stats() do
+    GenServer.call(__MODULE__, :cluster_stats)
+  end
+
+  # Server Callbacks
+
+  def init(opts) do
+    steal_threshold = Keyword.get(opts, :steal_threshold, @steal_threshold)
     
-    def __init__(self, max_steal_attempts: int = 3, steal_threshold: int = 2):
-        self.logger = logging.getLogger(__name__)
-        self.max_steal_attempts = max_steal_attempts
-        self.steal_threshold = steal_threshold
-        
-        # Task queues per node
-        self._node_queues: Dict[str, deque] = {}
-        self._node_locks: Dict[str, asyncio.Lock] = {}
-        
-        # Global state
-        self._active_nodes: Set[str] = set()
-        self._task_assignments: Dict[str, str] = {}  # task_id -> node_id
-        self._completed_tasks: Set[str] = set()
-        self._failed_tasks: Set[str] = set()
-        
-        # Metrics
-        self._steal_attempts = 0
-        self._successful_steals = 0
-        self._total_tasks_processed = 0
+    state = %__MODULE__{
+      nodes: %{},
+      load_balancer: :round_robin,
+      steal_threshold: steal_threshold,
+      steal_attempts: %{},
+      backoff_timer: nil
+    }
+
+    # Start work stealing process
+    schedule_work_stealing()
     
-    async def register_node(self, node_id: str) -> None:
-        """Register a new execution node."""
-        if node_id not in self._node_queues:
-            self._node_queues[node_id] = deque()
-            self._node_locks[node_id] = asyncio.Lock()
-            self._active_nodes.add(node_id)
-            self.logger.info(f"Registered node: {node_id}")
+    Logger.info("Distributed scheduler started with steal_threshold: #{steal_threshold}")
+    {:ok, state}
+  end
+
+  def handle_call({:add_node, node_config}, _from, state) do
+    node_id = node_config[:node_id]
     
-    async def unregister_node(self, node_id: str) -> None:
-        """Unregister an execution node and redistribute its tasks."""
-        if node_id in self._active_nodes:
-            self._active_nodes.discard(node_id)
+    case Map.has_key?(state.nodes, node_id) do
+      true ->
+        {:reply, {:error, :node_exists}, state}
+      
+      false ->
+        {:ok, node_pid} = Node.start_link(node_config)
+        new_nodes = Map.put(state.nodes, node_id, %{
+          pid: node_pid,
+          config: node_config,
+          last_seen: System.monotonic_time(:millisecond),
+          active: true
+        })
+        
+        Logger.info("Node #{node_id} added to cluster")
+        {:reply, :ok, %{state | nodes: new_nodes}}
+    end
+  end
+
+  def handle_call({:remove_node, node_id}, _from, state) do
+    case Map.get(state.nodes, node_id) do
+      nil ->
+        {:reply, {:error, :node_not_found}, state}
+      
+      node_info ->
+        GenServer.stop(node_info.pid)
+        new_nodes = Map.delete(state.nodes, node_id)
+        new_attempts = Map.delete(state.steal_attempts, node_id)
+        
+        Logger.info("Node #{node_id} removed from cluster")
+        {:reply, :ok, %{state | nodes: new_nodes, steal_attempts: new_attempts}}
+    end
+  end
+
+  def handle_call({:schedule_task, task}, _from, state) do
+    case select_target_node(state) do
+      {:ok, node_id} ->
+        case assign_task_to_node(node_id, task, state) do
+          :ok ->
+            Logger.debug("Task #{task.id} scheduled to node #{node_id}")
+            {:reply, {:ok, node_id}, state}
+          
+          {:error, reason} ->
+            Logger.warn("Failed to schedule task #{task.id} to node #{node_id}: #{reason}")
+            {:reply, {:error, reason}, state}
+        end
+      
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  def handle_call(:cluster_stats, _from, state) do
+    stats = collect_cluster_stats(state)
+    {:reply, stats, state}
+  end
+
+  def handle_info(:work_stealing, state) do
+    new_state = attempt_work_stealing(state)
+    schedule_work_stealing()
+    {:noreply, new_state}
+  end
+
+  def handle_info({:node_heartbeat, node_id}, state) do
+    case Map.get(state.nodes, node_id) do
+      nil ->
+        {:noreply, state}
+      
+      node_info ->
+        updated_info = %{node_info | last_seen: System.monotonic_time(:millisecond)}
+        new_nodes = Map.put(state.nodes, node_id, updated_info)
+        {:noreply, %{state | nodes: new_nodes}}
+    end
+  end
+
+  # Private Functions
+
+  defp select_target_node(state) do
+    active_nodes = get_active_nodes(state)
+    
+    case Enum.count(active_nodes) do
+      0 ->
+        {:error, :no_nodes_available}
+      
+      _ ->
+        # Simple round-robin for now, can be enhanced with load-based selection
+        node_id = active_nodes |> Enum.random()
+        {:ok, node_id}
+    end
+  end
+
+  defp assign_task_to_node(node_id, task, state) do
+    case Map.get(state.nodes, node_id) do
+      nil ->
+        {:error, :node_not_found}
+      
+      node_info ->
+        try do
+          Node.assign_task(node_info.pid, task)
+          :ok
+        catch
+          :exit, reason ->
+            Logger.warn("Node #{node_id} died during task assignment: #{inspect(reason)}")
+            {:error, :node_unavailable}
+        end
+    end
+  end
+
+  defp attempt_work_stealing(state) do
+    node_loads = get_node_loads(state)
+    
+    case find_steal_opportunities(node_loads, state.steal_threshold) do
+      [] ->
+        state
+      
+      opportunities ->
+        Enum.reduce(opportunities, state, fn {idle_node, busy_node}, acc_state ->
+          steal_work(idle_node, busy_node, acc_state)
+        end)
+    end
+  end
+
+  defp find_steal_opportunities(node_loads, threshold) do
+    sorted_nodes = Enum.sort_by(node_loads, fn {_node, load} -> load end)
+    
+    case {List.first(sorted_nodes), List.last(sorted_nodes)} do
+      {{idle_node, idle_load}, {busy_node, busy_load}} 
+        when busy_load - idle_load >= threshold and idle_node != busy_node ->
+        [{idle_node, busy_node}]
+      
+      _ ->
+        []
+    end
+  end
+
+  defp steal_work(idle_node, busy_node, state) do
+    attempts = Map.get(state.steal_attempts, idle_node, 0)
+    
+    if attempts < @max_steal_attempts do
+      case WorkQueue.steal_task(busy_node) do
+        {:ok, task} ->
+          case assign_task_to_node(idle_node, task, state) do
+            :ok ->
+              Logger.debug("Successfully stole task #{task.id} from #{busy_node} to #{idle_node}")
+              %{state | steal_attempts: Map.put(state.steal_attempts, idle_node, 0)}
             
-            # Redistribute remaining tasks
-            async with self._node_locks.get(node_id, asyncio.Lock()):
-                remaining_tasks = list(self._node_queues.get(node_id, []))
-                if node_id in self._node_queues:
-                    del self._node_queues[node_id]
-                if node_id in self._node_locks:
-                    del self._node_locks[node_id]
-            
-            if remaining_tasks:
-                await self._redistribute_tasks(remaining_tasks)
-            
-            self.logger.info(f"Unregistered node: {node_id}, redistributed {len(remaining_tasks)} tasks")
+            {:error, _reason} ->
+              increment_steal_attempts(state, idle_node)
+          end
+        
+        {:error, _reason} ->
+          increment_steal_attempts(state, idle_node)
+      end
+    else
+      # Back off if too many failed attempts
+      state
+    end
+  end
+
+  defp increment_steal_attempts(state, node_id) do
+    current_attempts = Map.get(state.steal_attempts, node_id, 0)
+    %{state | steal_attempts: Map.put(state.steal_attempts, node_id, current_attempts + 1)}
+  end
+
+  defp get_active_nodes(state) do
+    current_time = System.monotonic_time(:millisecond)
+    timeout_ms = 30_000  # 30 seconds
     
-    async def submit_task(self, task: Task, priority: int = 0) -> None:
-        """Submit a task for execution."""
-        if not self._active_nodes:
-            raise RuntimeError("No active nodes available for task execution")
-        
-        task_item = TaskItem(task=task, priority=priority)
-        
-        # Find node with smallest queue
-        target_node = min(self._active_nodes, 
-                         key=lambda n: len(self._node_queues.get(n, [])))
-        
-        async with self._node_locks[target_node]:
-            # Insert by priority (higher priority first)
-            queue = self._node_queues[target_node]
-            inserted = False
-            for i, item in enumerate(queue):
-                if priority > item.priority:
-                    queue.insert(i, task_item)
-                    inserted = True
-                    break
-            
-            if not inserted:
-                queue.append(task_item)
-        
-        self._task_assignments[task.id] = target_node
-        self.logger.debug(f"Submitted task {task.id} to node {target_node}")
+    state.nodes
+    |> Enum.filter(fn {_node_id, node_info} ->
+      node_info.active and (current_time - node_info.last_seen) < timeout_ms
+    end)
+    |> Enum.map(fn {node_id, _} -> node_id end)
+  end
+
+  defp get_node_loads(state) do
+    state.nodes
+    |> Enum.map(fn {node_id, node_info} ->
+      case Node.get_load(node_info.pid) do
+        {:ok, load} -> {node_id, load}
+        {:error, _} -> {node_id, 0}  # Assume no load if can't get stats
+      end
+    end)
+  end
+
+  defp collect_cluster_stats(state) do
+    total_nodes = map_size(state.nodes)
+    active_nodes = length(get_active_nodes(state))
     
-    async def get_task(self, node_id: str) -> Optional[TaskItem]:
-        """Get next task for execution by a specific node."""
-        if node_id not in self._active_nodes:
-            return None
-        
-        # First try to get task from own queue
-        async with self._node_locks[node_id]:
-            queue = self._node_queues[node_id]
-            if queue:
-                task_item = queue.popleft()
-                task_item.node_id = node_id
-                return task_item
-        
-        # If own queue is empty, try work stealing
-        return await self._attempt_work_steal(node_id)
+    node_stats = state.nodes
+    |> Enum.map(fn {node_id, node_info} ->
+      case Node.get_stats(node_info.pid) do
+        {:ok, stats} -> {node_id, stats}
+        {:error, _} -> {node_id, %{error: "unavailable"}}
+      end
+    end)
+    |> Map.new()
     
-    async def _attempt_work_steal(self, requesting_node: str) -> Optional[TaskItem]:
-        """Attempt to steal work from other nodes."""
-        self._steal_attempts += 1
-        
-        # Find nodes with more tasks than threshold
-        candidate_nodes = []
-        for node_id in self._active_nodes:
-            if node_id != requesting_node:
-                queue_size = len(self._node_queues.get(node_id, []))
-                if queue_size > self.steal_threshold:
-                    candidate_nodes.append((node_id, queue_size))
-        
-        # Sort by queue size (descending)
-        candidate_nodes.sort(key=lambda x: x[1], reverse=True)
-        
-        for node_id, _ in candidate_nodes[:self.max_steal_attempts]:
-            async with self._node_locks[node_id]:
-                queue = self._node_queues[node_id]
-                if len(queue) > self.steal_threshold:
-                    # Steal from the end (lowest priority tasks)
-                    stolen_task = queue.pop()
-                    stolen_task.node_id = requesting_node
-                    
-                    # Update assignment
-                    self._task_assignments[stolen_task.task.id] = requesting_node
-                    
-                    self._successful_steals += 1
-                    self.logger.debug(
-                        f"Node {requesting_node} stole task {stolen_task.task.id} from {node_id}"
-                    )
-                    return stolen_task
-        
-        return None
-    
-    async def _redistribute_tasks(self, tasks: List[TaskItem]) -> None:
-        """Redistribute tasks across available nodes."""
-        if not self._active_nodes or not tasks:
-            return
-        
-        nodes = list(self._active_nodes)
-        node_index = 0
-        
-        for task_item in tasks:
-            target_node = nodes[node_index % len(nodes)]
-            
-            async with self._node_locks[target_node]:
-                self._node_queues[target_node].append(task_item)
-            
-            self._task_assignments[task_item.task.id] = target_node
-            node_index += 1
-    
-    async def mark_task_completed(self, task_id: str) -> None:
-        """Mark a task as completed."""
-        self._completed_tasks.add(task_id)
-        self._total_tasks_processed += 1
-        if task_id in self._task_assignments:
-            del self._task_assignments[task_id]
-        
-        self.logger.debug(f"Marked task {task_id} as completed")
-    
-    async def mark_task_failed(self, task_id: str, retry: bool = True) -> None:
-        """Mark a task as failed."""
-        if not retry:
-            self._failed_tasks.add(task_id)
-            if task_id in self._task_assignments:
-                del self._task_assignments[task_id]
-        
-        self.logger.debug(f"Marked task {task_id} as failed (retry={retry})")
-    
-    def get_metrics(self) -> Dict[str, Any]:
-        """Get scheduler performance metrics."""
-        total_queued = sum(len(queue) for queue in self._node_queues.values())
-        steal_success_rate = (
-            self._successful_steals / max(self._steal_attempts, 1) * 100
-        )
-        
-        return {
-            'active_nodes': len(self._active_nodes),
-            'total_queued_tasks': total_queued,
-            'completed_tasks': len(self._completed_tasks),
-            'failed_tasks': len(self._failed_tasks),
-            'total_processed': self._total_tasks_processed,
-            'steal_attempts': self._steal_attempts,
-            'successful_steals': self._successful_steals,
-            'steal_success_rate': steal_success_rate,
-            'node_queue_sizes': {
-                node_id: len(queue) 
-                for node_id, queue in self._node_queues.items()
-            }
-        }
-    
-    async def get_status(self) -> Dict[str, Any]:
-        """Get current scheduler status."""
-        return {
-            'scheduler_type': 'work_stealing',
-            'metrics': self.get_metrics(),
-            'active_nodes': list(self._active_nodes),
-            'pending_assignments': len(self._task_assignments)
-        }
+    %{
+      total_nodes: total_nodes,
+      active_nodes: active_nodes,
+      node_stats: node_stats,
+      steal_threshold: state.steal_threshold
+    }
+  end
+
+  defp schedule_work_stealing() do
+    Process.send_after(self(), :work_stealing, 1000)  # Check every second
+  end
+end
