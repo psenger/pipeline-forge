@@ -1,20 +1,22 @@
-"""
-Pipeline Forge - An intelligent CLI framework for data processing pipelines.
+"""Pipeline Forge - An intelligent CLI framework for data processing pipelines.
 
-This package provides tools for building, orchestrating, and monitoring
-complex data processing workflows with real-time visualization.
+Provides comprehensive tools for building, orchestrating, and monitoring
+complex data processing pipelines with real-time visualization and
+distributed execution capabilities.
 """
-
-__version__ = "0.1.0"
-__author__ = "Pipeline Forge Team"
-__email__ = "team@pipeline-forge.com"
 
 from .core.pipeline import Pipeline
-from .core.executor import PipelineExecutor
-from .core.monitor import PipelineMonitor
+from .core.task import Task
+from .core.config import Config
+from .cli.main import main
+
+__version__ = "1.0.0"
+__author__ = "Pipeline Forge Team"
+__description__ = "Intelligent CLI framework for data processing pipelines"
 
 __all__ = [
     "Pipeline",
-    "PipelineExecutor", 
-    "PipelineMonitor",
+    "Task",
+    "Config",
+    "main",
 ]
