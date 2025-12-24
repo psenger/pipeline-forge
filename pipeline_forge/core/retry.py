@@ -144,3 +144,7 @@ class RetryManager:
                 "max_delay": self.retry_config.max_delay
             }
         }
+
+
+# Alias for backwards compatibility
+RetryHandler = RetryManager

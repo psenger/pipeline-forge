@@ -3,11 +3,32 @@ import logging
 import subprocess
 import time
 from typing import Dict, Any, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 
 from .task import Task, TaskState
 from .retry import RetryHandler
 from .circuit_breaker import CircuitBreaker
+
+
+class ExecutionMode(Enum):
+    """Execution mode for pipeline tasks."""
+
+    SEQUENTIAL = "sequential"
+    PARALLEL = "parallel"
+    DISTRIBUTED = "distributed"
+
+
+@dataclass
+class ExecutionResult:
+    """Result of task execution."""
+
+    success: bool
+    task_name: str
+    duration: float = 0.0
+    error: Optional[str] = None
+    output: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -34,7 +55,7 @@ class Executor:
         self.max_concurrent_tasks = max_concurrent_tasks
         self.semaphore = asyncio.Semaphore(max_concurrent_tasks)
         self.retry_handler = RetryHandler()
-        self.circuit_breaker = CircuitBreaker(failure_threshold=5, reset_timeout=60)
+        self.circuit_breaker = CircuitBreaker(failure_threshold=5, timeout=60)
         self.logger = logging.getLogger("executor")
         
         # Execution tracking with corruption detection
@@ -199,11 +220,11 @@ class Executor:
                 
                 self.logger.info(f"Starting execution of task {task.name} (attempt {context.attempt})")
                 
-                # Execute with retry logic
-                success = await self.retry_handler.execute_with_retry(
-                    lambda: self._execute_command(task, context),
-                    task.name
-                )
+                # Execute with retry logic - use async wrapper
+                async def execute_task_command():
+                    return await self._execute_command(task, context)
+
+                success = await self.retry_handler.execute_with_retry(execute_task_command)
                 
                 if success:
                     task.state = TaskState.COMPLETED
@@ -239,3 +260,7 @@ class Executor:
             'circuit_breaker_state': self.circuit_breaker.state.value,
             'max_concurrent_tasks': self.max_concurrent_tasks
         }
+
+
+# Alias for backwards compatibility
+PipelineExecutor = Executor

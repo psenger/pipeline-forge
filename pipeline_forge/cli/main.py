@@ -125,29 +125,34 @@ def create_parser() -> argparse.ArgumentParser:
 
 def cmd_run(args: argparse.Namespace, config: Config) -> int:
     """Execute pipeline command.
-    
+
     Args:
         args: Parsed command line arguments
         config: Configuration instance
-        
+
     Returns:
         Exit code (0 for success, 1 for error)
     """
+    import asyncio
+
+    async def run_pipeline():
+        pipeline = Pipeline.from_file(args.pipeline_file, config)
+
+        if args.dashboard:
+            dashboard = TerminalDashboard()
+            success = await pipeline.execute(dashboard=dashboard)
+        else:
+            success = await pipeline.execute()
+
+        return 0 if success else 1
+
     try:
         if not args.pipeline_file.exists():
             print(f"Error: Pipeline file not found: {args.pipeline_file}")
             return 1
-            
-        pipeline = Pipeline.from_file(args.pipeline_file, config)
-        
-        if args.dashboard:
-            dashboard = TerminalDashboard()
-            result = pipeline.execute(dashboard=dashboard)
-        else:
-            result = pipeline.execute()
-            
-        return 0 if result.success else 1
-        
+
+        return asyncio.run(run_pipeline())
+
     except Exception as e:
         print(f"Error executing pipeline: {e}")
         logging.exception("Pipeline execution failed")

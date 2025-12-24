@@ -2,6 +2,8 @@
 
 This guide helps diagnose and resolve common issues when using Pipeline Forge.
 
+> **Note:** Some commands shown below are planned for future releases. Commands marked with `[PLANNED]` are not yet available. See [ROADMAP.md](ROADMAP.md) for release timeline.
+
 ## Common Issues
 
 ### Pipeline Execution Issues
@@ -18,13 +20,13 @@ This guide helps diagnose and resolve common issues when using Pipeline Forge.
 **Solutions:**
 ```bash
 # Validate pipeline configuration
-pipeline-forge validate pipeline.yaml
+python -m pipeline_forge.cli.main validate pipeline.yaml
 
-# Check dependency graph
-pipeline-forge analyze dependencies pipeline.yaml
+# [PLANNED] Check dependency graph
+# pipeline-forge analyze dependencies pipeline.yaml
 
-# Lint YAML syntax
-pipeline-forge lint pipeline.yaml
+# [PLANNED] Lint YAML syntax
+# pipeline-forge lint pipeline.yaml
 ```
 
 #### Task Execution Failures
@@ -34,13 +36,13 @@ pipeline-forge lint pipeline.yaml
 **Debugging steps:**
 ```bash
 # Enable verbose logging
-pipeline-forge run --log-level debug pipeline.yaml
+python -m pipeline_forge.cli.main run pipeline.yaml --log-level DEBUG
 
-# Run single task in isolation
-pipeline-forge run --task task_name --isolate pipeline.yaml
+# [PLANNED] Run single task in isolation
+# pipeline-forge run --task task_name --isolate pipeline.yaml
 
-# Check task logs
-pipeline-forge logs --task task_name --last-run
+# [PLANNED] Check task logs
+# pipeline-forge logs --task task_name --last-run
 ```
 
 #### Memory Issues
@@ -76,15 +78,17 @@ global_config:
 
 **Debugging:**
 ```bash
-# Test node connectivity
-pipeline-forge node test-connection --host node_ip --port port
+# [PLANNED] Test node connectivity
+# pipeline-forge node test-connection --host node_ip --port port
 
-# Check node status
-pipeline-forge cluster status
+# [PLANNED] Check node status
+# pipeline-forge cluster status
 
-# View node logs
-pipeline-forge node logs --node node_id
+# [PLANNED] View node logs
+# pipeline-forge node logs --node node_id
 ```
+
+> **Note:** Distributed execution is in Alpha. These CLI commands are planned for a future release.
 
 **Common fixes:**
 - Verify network connectivity
@@ -118,15 +122,17 @@ distributed:
 
 **Solutions:**
 ```bash
-# List available plugins
-pipeline-forge plugins list
+# [PLANNED] List available plugins
+# pipeline-forge plugins list
 
-# Install missing plugin
-pipeline-forge plugins install plugin_name
+# [PLANNED] Install missing plugin
+# pipeline-forge plugins install plugin_name
 
-# Verify plugin installation
-pipeline-forge plugins verify plugin_name
+# [PLANNED] Verify plugin installation
+# pipeline-forge plugins verify plugin_name
 ```
+
+> **Note:** Plugin CLI commands are planned. Currently, plugins are registered programmatically via Python API.
 
 #### Plugin Compatibility
 
@@ -134,14 +140,14 @@ pipeline-forge plugins verify plugin_name
 
 **Solutions:**
 ```bash
-# Check plugin versions
-pipeline-forge plugins versions
+# [PLANNED] Check plugin versions
+# pipeline-forge plugins versions
 
-# Update plugin
-pipeline-forge plugins update plugin_name
+# [PLANNED] Update plugin
+# pipeline-forge plugins update plugin_name
 
-# Downgrade if necessary
-pipeline-forge plugins install plugin_name==1.2.3
+# [PLANNED] Downgrade if necessary
+# pipeline-forge plugins install plugin_name==1.2.3
 ```
 
 ### Dashboard and Monitoring Issues
@@ -157,14 +163,14 @@ pipeline-forge plugins install plugin_name==1.2.3
 
 **Solutions:**
 ```bash
-# Use simplified dashboard
-pipeline-forge run --dashboard-mode simple pipeline.yaml
+# Run with dashboard enabled
+python -m pipeline_forge.cli.main run pipeline.yaml --dashboard
 
-# Check terminal capabilities
-pipeline-forge dashboard test-terminal
+# Start standalone dashboard on different port
+python -m pipeline_forge.cli.main dashboard --port 8081
 
-# Run with alternative port
-pipeline-forge run --dashboard-port 8081 pipeline.yaml
+# [PLANNED] Check terminal capabilities
+# pipeline-forge dashboard test-terminal
 ```
 
 #### Metrics Collection Issues
@@ -173,54 +179,63 @@ pipeline-forge run --dashboard-port 8081 pipeline.yaml
 
 **Debugging:**
 ```bash
-# Test metrics collection
-pipeline-forge metrics test
+# [PLANNED] Test metrics collection
+# pipeline-forge metrics test
 
-# Enable metrics debugging
-pipeline-forge run --metrics-debug pipeline.yaml
+# [PLANNED] Enable metrics debugging
+# pipeline-forge run --metrics-debug pipeline.yaml
 
-# Check metrics storage
-pipeline-forge metrics storage-info
+# [PLANNED] Check metrics storage
+# pipeline-forge metrics storage-info
 ```
+
+> **Note:** Advanced metrics CLI is planned. Currently, metrics are collected internally and displayed on the dashboard.
 
 ## Diagnostic Tools
 
-### Health Check
+> **Note:** Most diagnostic CLI commands are planned for future releases. See [ROADMAP.md](ROADMAP.md).
+
+### Health Check [PLANNED]
 
 ```bash
-# Comprehensive system health check
-pipeline-forge health-check
+# [PLANNED] Comprehensive system health check
+# pipeline-forge health-check
 
-# Check specific components
-pipeline-forge health-check --component dashboard
-pipeline-forge health-check --component distributed
-pipeline-forge health-check --component plugins
+# [PLANNED] Check specific components
+# pipeline-forge health-check --component dashboard
+# pipeline-forge health-check --component distributed
+# pipeline-forge health-check --component plugins
 ```
 
-### Log Analysis
+### Log Analysis [PLANNED]
 
 ```bash
-# View recent logs
-pipeline-forge logs --recent 1h
+# [PLANNED] View recent logs
+# pipeline-forge logs --recent 1h
 
-# Filter by severity
-pipeline-forge logs --level error --recent 24h
+# [PLANNED] Filter by severity
+# pipeline-forge logs --level error --recent 24h
 
-# Export logs for analysis
-pipeline-forge logs export --format json --output debug.log
+# [PLANNED] Export logs for analysis
+# pipeline-forge logs export --format json --output debug.log
 ```
 
-### Performance Analysis
+**Current workaround:** Use Python logging with `--log-level DEBUG`:
+```bash
+python -m pipeline_forge.cli.main run pipeline.yaml --log-level DEBUG 2>&1 | tee debug.log
+```
+
+### Performance Analysis [PLANNED]
 
 ```bash
-# Generate performance report
-pipeline-forge analyze performance --pipeline pipeline.yaml
+# [PLANNED] Generate performance report
+# pipeline-forge analyze performance --pipeline pipeline.yaml
 
-# Identify bottlenecks
-pipeline-forge analyze bottlenecks --last-run
+# [PLANNED] Identify bottlenecks
+# pipeline-forge analyze bottlenecks --last-run
 
-# Resource utilization report
-pipeline-forge analyze resources --duration 1h
+# [PLANNED] Resource utilization report
+# pipeline-forge analyze resources --duration 1h
 ```
 
 ## Configuration Debugging
@@ -229,13 +244,13 @@ pipeline-forge analyze resources --duration 1h
 
 ```bash
 # Validate complete configuration
-pipeline-forge validate --strict pipeline.yaml
+python -m pipeline_forge.cli.main validate pipeline.yaml
 
-# Check for common issues
-pipeline-forge lint --check-all pipeline.yaml
+# [PLANNED] Check for common issues
+# pipeline-forge lint --check-all pipeline.yaml
 
-# Dry run to test configuration
-pipeline-forge run --dry-run pipeline.yaml
+# [PLANNED] Dry run to test configuration
+# pipeline-forge run --dry-run pipeline.yaml
 ```
 
 ### Environment Issues
@@ -245,24 +260,22 @@ pipeline-forge run --dry-run pipeline.yaml
 ```bash
 # Check Python version compatibility
 python --version
-pip list | grep pipeline-forge
 
-# Verify dependencies
-pipeline-forge deps check
+# Check installed dependencies
+pip list | grep -E "(click|pyyaml|rich|psutil|jsonschema)"
 
-# Reinstall if necessary
-pip uninstall pipeline-forge
-pip install pipeline-forge
+# Reinstall dependencies if necessary
+pip install -r requirements.txt
 ```
 
 #### System Resources
 
 ```bash
-# Check available resources
-pipeline-forge system info
+# [PLANNED] Check available resources
+# pipeline-forge system info
 
-# Monitor resource usage
-pipeline-forge monitor resources --duration 5m
+# [PLANNED] Monitor resource usage
+# pipeline-forge monitor resources --duration 5m
 ```
 
 ## Getting Help
@@ -272,43 +285,46 @@ pipeline-forge monitor resources --duration 5m
 Always run with verbose output when troubleshooting:
 
 ```bash
-pipeline-forge run --verbose --log-level debug pipeline.yaml
+python -m pipeline_forge.cli.main run pipeline.yaml --log-level DEBUG
 ```
 
 ### Debug Mode
 
 ```bash
-# Enable debug mode
-export PIPELINE_FORGE_DEBUG=1
-pipeline-forge run pipeline.yaml
-
-# Enable specific debug categories
-export PIPELINE_FORGE_DEBUG_CATEGORIES="scheduler,executor,metrics"
+# Enable debug logging
+python -m pipeline_forge.cli.main run pipeline.yaml --log-level DEBUG 2>&1 | tee debug.log
 ```
 
-### Collecting Debug Information
+### Collecting Debug Information [PLANNED]
 
 ```bash
-# Generate debug bundle
-pipeline-forge debug bundle --output debug-info.tar.gz
+# [PLANNED] Generate debug bundle
+# pipeline-forge debug bundle --output debug-info.tar.gz
 
-# Include system information
-pipeline-forge debug bundle --include-system --output debug-info.tar.gz
+# [PLANNED] Include system information
+# pipeline-forge debug bundle --include-system --output debug-info.tar.gz
+```
+
+**Current workaround:** Collect logs manually and include Python/system version:
+```bash
+python --version > debug-info.txt
+pip freeze >> debug-info.txt
+python -m pipeline_forge.cli.main run pipeline.yaml --log-level DEBUG 2>&1 >> debug-info.txt
 ```
 
 ## Error Codes
 
-| Exit Code | Description |
-|-----------|-------------|
-| 0 | Success |
-| 1 | General error |
-| 2 | Configuration error |
-| 3 | Task execution error |
-| 4 | Network/distributed error |
-| 5 | Plugin error |
-| 6 | Resource exhaustion |
-| 7 | Permission error |
-| 8 | Timeout error |
+| Exit Code | Description               |
+|-----------|---------------------------|
+| 0         | Success                   |
+| 1         | General error             |
+| 2         | Configuration error       |
+| 3         | Task execution error      |
+| 4         | Network/distributed error |
+| 5         | Plugin error              |
+| 6         | Resource exhaustion       |
+| 7         | Permission error          |
+| 8         | Timeout error             |
 
 ## FAQ
 

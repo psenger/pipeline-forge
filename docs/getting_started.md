@@ -1,293 +1,274 @@
 # Getting Started with Pipeline Forge
 
-Pipeline Forge is an intelligent CLI framework for building, orchestrating, and monitoring complex data processing pipelines. This guide will help you get up and running quickly.
+Pipeline Forge is a CLI framework for building, orchestrating, and monitoring data processing pipelines. This guide will get you running your first pipeline in under 5 minutes.
+
+## Prerequisites
+
+- **Python 3.8+** — [Download Python](https://www.python.org/downloads/)
+- **pip** — Included with Python 3.4+
+
+Verify your Python version:
+```bash
+python --version
+# Should output: Python 3.8.x or higher
+```
+
+---
 
 ## Installation
 
-### Prerequisites
-
-- Python 3.8 or higher
-- pip package manager
-
-### Install from PyPI
+### From Source (Current Method)
 
 ```bash
-pip install pipeline-forge
-```
-
-### Install from Source
-
-```bash
+# Clone the repository
 git clone https://github.com/your-org/pipeline-forge.git
 cd pipeline-forge
-pip install -e .
+
+# Install dependencies
+pip install -r requirements.txt
 ```
 
 ### Verify Installation
 
 ```bash
-pipeline-forge --version
-pipeline-forge --help
+python -m pipeline_forge.cli.main --version
+# Should output: pipeline-forge 1.0.0
+
+python -m pipeline_forge.cli.main --help
+# Should display available commands
 ```
 
-## Quick Start
+---
 
-### 1. Create Your First Pipeline
+## Quick Start: Your First Pipeline
 
-Create a file called `my_pipeline.yaml`:
+### Step 1: Create a Pipeline File
+
+Create `my_pipeline.yaml`:
 
 ```yaml
-name: hello_world_pipeline
+name: hello_pipeline
 version: "1.0"
 
 tasks:
-  - name: say_hello
-    command: "echo 'Hello, World!'"
+  - name: greet
+    command: "echo 'Hello from Pipeline Forge!'"
     timeout: 30
-    
-  - name: say_goodbye
-    command: "echo 'Goodbye, World!'"
-    dependencies: ["say_hello"]
+
+  - name: farewell
+    command: "echo 'Goodbye!'"
+    dependencies: ["greet"]
     timeout: 30
 
 settings:
+  parallel_tasks: 1
   log_level: INFO
-  dashboard_enabled: true
 ```
 
-### 2. Run Your Pipeline
+### Step 2: Validate the Pipeline
 
 ```bash
-pipeline-forge run my_pipeline.yaml
+python -m pipeline_forge.cli.main validate my_pipeline.yaml
 ```
 
-You should see output similar to:
-
+Expected output:
 ```
-┌─ Pipeline: hello_world_pipeline ────────────────────────┐
-│ Status: Running                                         │
-│ Progress: 1/2 tasks completed                           │
-├─────────────────────────────────────────────────────────┤
-│ ✓ say_hello           [████████████] 100% (0:00:01)    │
-│ → say_goodbye         [████████    ] 80%  (0:00:01)    │
-└─────────────────────────────────────────────────────────┘
-
-Hello, World!
-Goodbye, World!
-
-Pipeline completed successfully in 2.3 seconds
+Pipeline validation successful
 ```
 
-## Core Concepts
+### Step 3: Run the Pipeline
 
-### Tasks
+```bash
+python -m pipeline_forge.cli.main run my_pipeline.yaml
+```
 
-Tasks are the building blocks of your pipeline. Each task represents a single unit of work:
+Expected output:
+```
+2024-01-01 12:00:00 - pipeline.hello_pipeline - INFO - Starting pipeline execution: hello_pipeline
+2024-01-01 12:00:00 - pipeline.hello_pipeline - INFO - Executing task: greet
+Hello from Pipeline Forge!
+2024-01-01 12:00:01 - pipeline.hello_pipeline - INFO - Task completed: greet
+2024-01-01 12:00:01 - pipeline.hello_pipeline - INFO - Executing task: farewell
+Goodbye!
+2024-01-01 12:00:02 - pipeline.hello_pipeline - INFO - Task completed: farewell
+2024-01-01 12:00:02 - pipeline.hello_pipeline - INFO - Pipeline execution completed: hello_pipeline
+```
+
+### Step 4: Run with Dashboard (Optional)
+
+```bash
+python -m pipeline_forge.cli.main run my_pipeline.yaml --dashboard
+```
+
+This displays a real-time terminal dashboard showing task progress:
+
+![Dashboard Demo](assets/dashboard-screenshot.gif)
+
+---
+
+## CLI Commands Reference
+
+| Command     | Description                | Example                                                    |
+|-------------|----------------------------|------------------------------------------------------------|
+| `run`       | Execute a pipeline         | `python -m pipeline_forge.cli.main run pipeline.yaml`      |
+| `validate`  | Validate pipeline config   | `python -m pipeline_forge.cli.main validate pipeline.yaml` |
+| `init`      | Create new project         | `python -m pipeline_forge.cli.main init my_project`        |
+| `dashboard` | Start standalone dashboard | `python -m pipeline_forge.cli.main dashboard --port 8080`  |
+
+### Common Options
+
+```bash
+# Set log level
+python -m pipeline_forge.cli.main run pipeline.yaml --log-level DEBUG
+
+# Run with dashboard
+python -m pipeline_forge.cli.main run pipeline.yaml --dashboard
+
+# Enable distributed mode (Alpha)
+python -m pipeline_forge.cli.main run pipeline.yaml --distributed
+```
+
+---
+
+## Pipeline Configuration
+
+### Task Definition
 
 ```yaml
 tasks:
-  - name: unique_task_name
-    command: "shell command to execute"
-    timeout: 300  # seconds
-    dependencies: ["other_task_name"]
-    retry:
+  - name: task_name          # Required: unique identifier
+    command: "shell command" # Required: command to execute
+    timeout: 300             # Optional: timeout in seconds (default: 300)
+    dependencies: []         # Optional: list of task names this depends on
+    retry:                   # Optional: retry configuration
       max_attempts: 3
       backoff_factor: 1.5
-    environment:
+    environment:             # Optional: environment variables
       MY_VAR: "value"
-```
-
-### Dependencies
-
-Tasks can depend on other tasks. Pipeline Forge automatically resolves the execution order:
-
-```yaml
-tasks:
-  - name: task_a
-    command: "echo 'Task A'"
-    
-  - name: task_b
-    command: "echo 'Task B'"
-    dependencies: ["task_a"]
-    
-  - name: task_c
-    command: "echo 'Task C'"
-    dependencies: ["task_a", "task_b"]
 ```
 
 ### Settings
 
-Global pipeline settings control execution behavior:
-
 ```yaml
 settings:
-  parallel_tasks: 4        # Max concurrent tasks
-  log_level: INFO          # DEBUG, INFO, WARNING, ERROR
-  dashboard_enabled: true  # Show real-time dashboard
-  output_dir: "./outputs" # Directory for outputs
-  timeout: 3600           # Global timeout in seconds
+  parallel_tasks: 4          # Max concurrent tasks (default: 4)
+  log_level: INFO            # DEBUG, INFO, WARNING, ERROR
+  dashboard_enabled: true    # Show dashboard during run
 ```
 
-## Common Patterns
+---
 
-### Data Processing Pipeline
+## Example: ETL Pipeline
+
+A practical data processing pipeline:
 
 ```yaml
-name: data_processing
+name: customer_etl
 version: "1.0"
 
 tasks:
-  - name: extract
-    command: "python scripts/extract.py"
-    timeout: 600
-    
+  - name: extract_customers
+    command: "python scripts/extract.py --source customers.csv"
+    timeout: 120
+
+  - name: extract_orders
+    command: "python scripts/extract.py --source orders.csv"
+    timeout: 120
+
   - name: transform
     command: "python scripts/transform.py"
-    dependencies: ["extract"]
-    timeout: 1200
+    dependencies: ["extract_customers", "extract_orders"]
+    timeout: 300
     retry:
       max_attempts: 3
       backoff_factor: 2.0
-    
+
   - name: load
-    command: "python scripts/load.py"
+    command: "python scripts/load.py --target warehouse"
     dependencies: ["transform"]
-    timeout: 300
+    timeout: 180
+
+  - name: notify
+    command: "python scripts/notify.py --channel slack"
+    dependencies: ["load"]
+    timeout: 60
 
 settings:
-  parallel_tasks: 2
+  parallel_tasks: 2  # extract_customers and extract_orders run in parallel
   log_level: INFO
 ```
 
-### Machine Learning Pipeline
+**Execution order:**
+1. `extract_customers` and `extract_orders` run in parallel
+2. `transform` runs after both extracts complete
+3. `load` runs after transform
+4. `notify` runs after load
 
-```yaml
-name: ml_training
-version: "1.0"
+---
 
-tasks:
-  - name: prepare_data
-    command: "python prepare_data.py"
-    timeout: 900
-    
-  - name: train_model
-    command: "python train.py --epochs 100"
-    dependencies: ["prepare_data"]
-    timeout: 3600
-    environment:
-      CUDA_VISIBLE_DEVICES: "0"
-    
-  - name: evaluate_model
-    command: "python evaluate.py"
-    dependencies: ["train_model"]
-    timeout: 300
-    
-  - name: deploy_model
-    command: "python deploy.py"
-    dependencies: ["evaluate_model"]
-    timeout: 600
+## Troubleshooting
 
-settings:
-  parallel_tasks: 1  # Sequential execution for ML
-  log_level: DEBUG
-```
+### Pipeline Fails to Start
 
-## CLI Commands
+**Error:** `Pipeline configuration invalid`
 
-### Run Pipeline
-
+**Solution:**
 ```bash
-# Basic execution
-pipeline-forge run pipeline.yaml
-
-# With specific tasks
-pipeline-forge run pipeline.yaml --tasks task1,task2
-
-# Dry run (validate only)
-pipeline-forge run pipeline.yaml --dry-run
-
-# With custom log level
-pipeline-forge run pipeline.yaml --log-level DEBUG
+# Validate configuration
+python -m pipeline_forge.cli.main validate pipeline.yaml
 ```
 
-### Validate Configuration
+Check for:
+- Valid YAML syntax
+- Required fields (`name`, `version`, `tasks`)
+- No circular dependencies
 
+### Task Fails
+
+**Error:** `Task 'task_name' failed with exit code 1`
+
+**Solutions:**
+1. Check the command works standalone:
+   ```bash
+   # Test the command directly
+   echo 'Hello'  # or whatever command is failing
+   ```
+
+2. Enable debug logging:
+   ```bash
+   python -m pipeline_forge.cli.main run pipeline.yaml --log-level DEBUG
+   ```
+
+3. Increase timeout if task is slow:
+   ```yaml
+   tasks:
+     - name: slow_task
+       command: "..."
+       timeout: 600  # Increase from default
+   ```
+
+### Dashboard Not Showing
+
+**Cause:** Terminal may not support Rich library features.
+
+**Solution:** Run without dashboard and check logs:
 ```bash
-# Validate YAML syntax and dependencies
-pipeline-forge validate pipeline.yaml
-
-# Detailed validation report
-pipeline-forge validate pipeline.yaml --detailed
+python -m pipeline_forge.cli.main run pipeline.yaml --log-level INFO
 ```
 
-### List Available Plugins
-
-```bash
-pipeline-forge plugins list
-```
-
-### Show Pipeline Status
-
-```bash
-pipeline-forge status pipeline_name
-```
-
-## Error Handling
-
-Pipeline Forge provides robust error handling:
-
-### Retry Mechanisms
-
-```yaml
-tasks:
-  - name: flaky_task
-    command: "python flaky_script.py"
-    retry:
-      max_attempts: 5
-      backoff_factor: 1.5
-      max_delay: 300
-      retry_exceptions: ["ConnectionError", "TimeoutError"]
-```
-
-### Circuit Breakers
-
-Automatically prevent cascading failures:
-
-```yaml
-settings:
-  circuit_breaker:
-    failure_threshold: 3
-    recovery_timeout: 60
-```
-
-## Performance Tips
-
-1. **Optimize Task Parallelism**: Set `parallel_tasks` based on your system resources
-2. **Use Appropriate Timeouts**: Prevent hanging tasks with reasonable timeouts
-3. **Monitor Resource Usage**: Use the dashboard to identify bottlenecks
-4. **Implement Proper Retry Logic**: Use exponential backoff for transient failures
-5. **Consider Task Granularity**: Break large tasks into smaller, manageable pieces
+---
 
 ## Next Steps
 
-Now that you have the basics, explore these advanced features:
+- [Architecture Overview](architecture.md) — Understand system design
+- [API Reference](api_reference.md) — Python API documentation
+- [Examples](examples/) — More pipeline patterns
+- [Performance Tuning](performance_tuning.md) — Optimization guide
+- [Troubleshooting](troubleshooting.md) — Common issues
 
-- [Plugin Development](plugins.md) - Create custom data transformations
-- [Distributed Execution](distributed.md) - Scale across multiple nodes
-- [Performance Monitoring](monitoring.md) - Profile and optimize pipelines
-- [API Reference](api_reference.md) - Detailed documentation
+---
 
 ## Getting Help
 
-- Check the [documentation](https://pipeline-forge.readthedocs.io)
-- Report issues on [GitHub](https://github.com/your-org/pipeline-forge/issues)
-- Join our [community forum](https://forum.pipeline-forge.org)
-
-## Example Projects
-
-Explore complete example projects in the `examples/` directory:
-
-- `examples/basic/` - Simple ETL pipeline
-- `examples/ml/` - Machine learning workflow
-- `examples/web_scraping/` - Data collection pipeline
-- `examples/distributed/` - Multi-node processing
+- Check [Troubleshooting Guide](troubleshooting.md)
+- Open an issue on [GitHub](https://github.com/your-org/pipeline-forge/issues)

@@ -1,14 +1,21 @@
 import asyncio
 import logging
 import time
-from typing import Dict, List, Optional, Any
+from pathlib import Path
+from typing import Dict, List, Optional, Any, Union
 from enum import Enum
 from dataclasses import dataclass, field
+
+import yaml
+from typing import TYPE_CHECKING
 
 from .task import Task
 from .dependency_resolver import DependencyResolver
 from .executor import Executor
 from ..dashboard.metrics_collector import MetricsCollector
+
+if TYPE_CHECKING:
+    from ..dashboard.terminal_dashboard import TerminalDashboard
 
 
 class PipelineState(Enum):
@@ -57,7 +64,63 @@ class Pipeline:
         self.failed_tasks: List[str] = []
         
         self._load_tasks()
-    
+
+    @classmethod
+    def from_file(cls, path: Union[str, Path], config: Optional[Any] = None) -> "Pipeline":
+        """Load a pipeline from a YAML file.
+
+        Args:
+            path: Path to the pipeline YAML file
+            config: Optional configuration object
+
+        Returns:
+            Pipeline instance
+        """
+        path = Path(path)
+        if not path.exists():
+            raise FileNotFoundError(f"Pipeline file not found: {path}")
+
+        with open(path, "r") as f:
+            pipeline_config = yaml.safe_load(f)
+
+        name = pipeline_config.get("name", path.stem)
+        return cls(name=name, config=pipeline_config)
+
+    def validate(self) -> List[str]:
+        """Validate the pipeline configuration.
+
+        Returns:
+            List of validation error messages (empty if valid)
+        """
+        errors = []
+
+        # Check required fields
+        if not self.name:
+            errors.append("Pipeline name is required")
+
+        if not self.tasks:
+            errors.append("Pipeline must have at least one task")
+
+        # Check for circular dependencies
+        try:
+            self.dependency_resolver.resolve_dependencies(list(self.tasks.values()))
+        except Exception as e:
+            errors.append(f"Dependency error: {e}")
+
+        # Validate each task
+        for task_name, task in self.tasks.items():
+            if not task.name:
+                errors.append(f"Task missing name")
+            if not task.command and not task.func:
+                errors.append(f"Task '{task_name}' has no command or function")
+
+            # Check dependencies exist
+            for dep in task.dependencies:
+                if dep not in self.tasks:
+                    errors.append(f"Task '{task_name}' depends on unknown task '{dep}'")
+
+        return errors
+
     def _load_tasks(self):
         """Load tasks from configuration"""
         tasks_config = self.config.get('tasks', [])
@@ -175,16 +238,28 @@ class Pipeline:
         self.logger.error("All recovery attempts from snapshots failed")
         return False
     
-    async def execute(self) -> bool:
-        """Execute the pipeline with state corruption detection and recovery"""
+    async def execute(self, dashboard: Optional["TerminalDashboard"] = None) -> bool:
+        """Execute the pipeline with state corruption detection and recovery.
+
+        Args:
+            dashboard: Optional terminal dashboard for real-time monitoring
+        """
         async with self.state_lock:
             try:
                 # Initial snapshot
                 await self._save_snapshot()
-                
+
                 self.state = PipelineState.RUNNING
                 self.start_time = time.time()
                 self.logger.info(f"Starting pipeline execution: {self.name}")
+
+                # Start dashboard if provided
+                if dashboard:
+                    from ..dashboard.terminal_dashboard import TaskStatus as DashboardTaskStatus
+                    dashboard.start(self.name)
+                    # Register all tasks as pending
+                    for task_name in self.tasks:
+                        dashboard.update_task_status(task_name, DashboardTaskStatus.PENDING)
                 
                 # Resolve dependencies
                 try:
@@ -210,15 +285,26 @@ class Pipeline:
                     
                     try:
                         self.logger.info(f"Executing task: {task.name}")
+
+                        # Update dashboard - task starting
+                        if dashboard:
+                            dashboard.update_task_status(task.name, DashboardTaskStatus.RUNNING)
+
                         success = await self.executor.execute_task(task)
-                        
+
                         if success:
                             self.completed_tasks.append(task.name)
                             self.logger.info(f"Task completed: {task.name}")
+                            if dashboard:
+                                dashboard.update_task_status(task.name, DashboardTaskStatus.COMPLETED)
                         else:
                             self.failed_tasks.append(task.name)
                             self.logger.error(f"Task failed: {task.name}")
+                            if dashboard:
+                                dashboard.update_task_status(task.name, DashboardTaskStatus.FAILED)
                             self.state = PipelineState.FAILED
+                            if dashboard:
+                                dashboard.stop()
                             return False
                         
                         # Save snapshot after each task
@@ -239,7 +325,11 @@ class Pipeline:
                 self.state = PipelineState.COMPLETED
                 self.end_time = time.time()
                 self.logger.info(f"Pipeline execution completed: {self.name}")
-                
+
+                # Stop dashboard
+                if dashboard:
+                    dashboard.stop()
+
                 # Final snapshot
                 await self._save_snapshot()
                 return True
@@ -247,6 +337,8 @@ class Pipeline:
             except Exception as e:
                 self.logger.error(f"Unexpected error during pipeline execution: {e}")
                 self.state = PipelineState.FAILED
+                if dashboard:
+                    dashboard.stop()
                 return False
     
     def get_execution_summary(self) -> Dict[str, Any]:

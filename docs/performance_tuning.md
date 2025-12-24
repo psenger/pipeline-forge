@@ -2,6 +2,8 @@
 
 This guide covers optimization techniques and best practices for maximizing Pipeline Forge performance.
 
+> **Note:** Some features described in this guide are planned for future releases. Sections marked with `[PLANNED]` are not yet available. See [ROADMAP.md](ROADMAP.md) for release timeline.
+
 ## Overview
 
 Pipeline Forge provides several mechanisms to optimize pipeline execution:
@@ -58,16 +60,21 @@ global_config:
     scheduler_threads: 2
 ```
 
-### Memory Profiling
+### Memory Profiling [PLANNED]
 
-Enable memory profiling to identify leaks and optimization opportunities:
+Memory profiling commands are planned for a future release:
 
 ```bash
-# Run with memory profiling
-pipeline-forge run --profile-memory pipeline.yaml
+# [PLANNED] Run with memory profiling
+# pipeline-forge run --profile-memory pipeline.yaml
 
-# View memory report
-pipeline-forge profile view memory-report.json
+# [PLANNED] View memory report
+# pipeline-forge profile view memory-report.json
+```
+
+**Current workaround:** Use Python's built-in profiling:
+```bash
+python -m cProfile -o profile.stats -m pipeline_forge.cli.main run pipeline.yaml
 ```
 
 ## Network Optimization
@@ -118,14 +125,20 @@ pipeline_config:
 
 ## Profiling and Monitoring
 
-### Built-in Profiler
+### Built-in Profiler [PLANNED]
 
 ```bash
-# Enable all profiling options
-pipeline-forge run --profile-all pipeline.yaml
+# [PLANNED] Enable all profiling options
+# pipeline-forge run --profile-all pipeline.yaml
 
-# Profile specific aspects
-pipeline-forge run --profile-cpu --profile-memory --profile-io pipeline.yaml
+# [PLANNED] Profile specific aspects
+# pipeline-forge run --profile-cpu --profile-memory --profile-io pipeline.yaml
+```
+
+**Current workaround:** Use Python's cProfile or py-spy:
+```bash
+pip install py-spy
+py-spy record -o profile.svg -- python -m pipeline_forge.cli.main run pipeline.yaml
 ```
 
 ### Performance Metrics
@@ -181,14 +194,19 @@ Key metrics to monitor:
 
 ## Benchmarking
 
-### Performance Testing
+### Performance Testing [PLANNED]
 
 ```bash
-# Run benchmark suite
-pipeline-forge benchmark --pipeline pipeline.yaml --iterations 10
+# [PLANNED] Run benchmark suite
+# pipeline-forge benchmark --pipeline pipeline.yaml --iterations 10
 
-# Compare configurations
-pipeline-forge benchmark compare config1.yaml config2.yaml
+# [PLANNED] Compare configurations
+# pipeline-forge benchmark compare config1.yaml config2.yaml
+```
+
+**Current workaround:** Use shell timing:
+```bash
+time python -m pipeline_forge.cli.main run pipeline.yaml
 ```
 
 ### Load Testing

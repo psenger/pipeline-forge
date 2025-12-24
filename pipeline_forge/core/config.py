@@ -139,9 +139,13 @@ class Config:
 
     def __setitem__(self, key: str, value: Any) -> None:
         """Allow dictionary-style setting of configuration.
-        
+
         Args:
             key: Configuration key
             value: Value to set
         """
         self._config[key] = value
+
+
+# Alias for backwards compatibility
+PipelineConfig = Config

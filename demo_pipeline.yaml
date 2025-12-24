@@ -1,0 +1,40 @@
+name: demo_pipeline
+version: "1.0"
+
+tasks:
+  - name: fetch_data
+    command: "echo 'Fetching data...' && sleep 3 && echo 'Data fetched'"
+    timeout: 30
+
+  - name: validate_schema
+    command: "echo 'Validating schema...' && sleep 2 && echo 'Schema valid'"
+    timeout: 30
+
+  - name: transform_records
+    command: "echo 'Transforming records...' && sleep 4 && echo 'Transform complete'"
+    dependencies: ["fetch_data", "validate_schema"]
+    timeout: 60
+
+  - name: enrich_data
+    command: "echo 'Enriching data...' && sleep 3 && echo 'Enrichment complete'"
+    dependencies: ["transform_records"]
+    timeout: 60
+
+  - name: quality_check
+    command: "echo 'Running quality checks...' && sleep 2 && echo 'Quality OK'"
+    dependencies: ["transform_records"]
+    timeout: 30
+
+  - name: load_warehouse
+    command: "echo 'Loading to warehouse...' && sleep 3 && echo 'Load complete'"
+    dependencies: ["enrich_data", "quality_check"]
+    timeout: 60
+
+  - name: send_notification
+    command: "echo 'Sending notification...' && sleep 1 && echo 'Notification sent'"
+    dependencies: ["load_warehouse"]
+    timeout: 30
+
+settings:
+  parallel_tasks: 2
+  log_level: INFO

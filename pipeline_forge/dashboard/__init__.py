@@ -2,10 +2,8 @@
 
 from .terminal_dashboard import TerminalDashboard
 from .metrics_collector import MetricsCollector
-from .visualizer import PipelineVisualizer
 
 __all__ = [
     "TerminalDashboard",
-    "MetricsCollector", 
-    "PipelineVisualizer"
+    "MetricsCollector",
 ]

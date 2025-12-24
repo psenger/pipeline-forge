@@ -94,3 +94,27 @@ class CircuitBreaker:
             self.state = CircuitState.CLOSED
             self.failure_count = 0
             self.last_failure_time = None
+
+    def can_execute(self) -> bool:
+        """Check if circuit breaker allows execution."""
+        with self._lock:
+            if self.state == CircuitState.CLOSED:
+                return True
+            elif self.state == CircuitState.OPEN:
+                if self._should_attempt_reset():
+                    self.state = CircuitState.HALF_OPEN
+                    logger.info("Circuit breaker moved to HALF_OPEN state")
+                    return True
+                return False
+            else:  # HALF_OPEN
+                return True
+
+    def record_success(self):
+        """Record a successful execution."""
+        with self._lock:
+            self._on_success()
+
+    def record_failure(self):
+        """Record a failed execution."""
+        with self._lock:
+            self._on_failure()

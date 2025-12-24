@@ -1,151 +1,204 @@
-defmodule PipelineForge.Core.DependencyResolver do
-  @moduledoc """
-  Resolves task dependencies and creates execution order for pipeline tasks.
-  Implements topological sorting with cycle detection.
-  """
+"""Resolves task dependencies and creates execution order for pipeline tasks.
 
-  alias PipelineForge.Core.Task
+Implements topological sorting with cycle detection.
+"""
 
-  @type dependency_graph :: %{String.t() => [String.t()]}
-  @type execution_order :: [String.t()]
+from typing import Dict, List, Set, Optional
+from dataclasses import dataclass
 
-  @doc """
-  Resolves dependencies and returns tasks in execution order.
-  Returns error if circular dependencies are detected.
-  """
-  @spec resolve([Task.t()]) :: {:ok, execution_order()} | {:error, String.t()}
-  def resolve(tasks) do
-    dependency_graph = build_dependency_graph(tasks)
-    
-    case detect_cycles(dependency_graph) do
-      {:error, cycle} -> 
-        {:error, "Circular dependency detected: #{Enum.join(cycle, " -> ")}"}
-      :ok -> 
-        {:ok, topological_sort(dependency_graph)}
-    end
-  end
 
-  @doc """
-  Gets tasks that are ready to run (no pending dependencies).
-  """
-  @spec get_ready_tasks([Task.t()]) :: [Task.t()]
-  def get_ready_tasks(tasks) do
-    completed_tasks = Enum.filter(tasks, &(&1.status == :completed))
-    pending_tasks = Enum.filter(tasks, &(&1.status == :pending))
-    
-    Enum.filter(pending_tasks, &Task.ready_to_run?(&1, completed_tasks))
-  end
+class CircularDependencyError(Exception):
+    """Raised when circular dependencies are detected."""
 
-  @doc """
-  Builds a dependency graph from task list.
-  """
-  @spec build_dependency_graph([Task.t()]) :: dependency_graph()
-  def build_dependency_graph(tasks) do
-    Enum.into(tasks, %{}, fn task ->
-      {task.name, task.depends_on}
-    end)
-  end
+    def __init__(self, cycle: List[str]):
+        self.cycle = cycle
+        super().__init__(f"Circular dependency detected: {' -> '.join(cycle)}")
 
-  @doc """
-  Detects circular dependencies in the dependency graph.
-  """
-  @spec detect_cycles(dependency_graph()) :: :ok | {:error, [String.t()]}
-  def detect_cycles(graph) do
-    case find_cycle(graph) do
-      nil -> :ok
-      cycle -> {:error, cycle}
-    end
-  end
 
-  defp find_cycle(graph) do
-    visited = MapSet.new()
-    path = MapSet.new()
-    
-    Enum.find_value(Map.keys(graph), fn node ->
-      if MapSet.member?(visited, node) do
-        nil
-      else
-        dfs_cycle_detection(graph, node, visited, path, [])
-      end
-    end)
-  end
+@dataclass
+class Task:
+    """Minimal task representation for dependency resolution."""
 
-  defp dfs_cycle_detection(graph, node, visited, path, current_path) do
-    cond do
-      MapSet.member?(path, node) ->
-        # Found cycle, extract it from current path
-        cycle_start_index = Enum.find_index(current_path, &(&1 == node))
-        Enum.drop(current_path, cycle_start_index) ++ [node]
-      
-      MapSet.member?(visited, node) ->
-        nil
-      
-      true ->
-        new_visited = MapSet.put(visited, node)
-        new_path = MapSet.put(path, node)
-        new_current_path = [node | current_path]
-        
-        dependencies = Map.get(graph, node, [])
-        
-        cycle = Enum.find_value(dependencies, fn dep ->
-          dfs_cycle_detection(graph, dep, new_visited, new_path, new_current_path)
-        end)
-        
-        if cycle do
-          cycle
-        else
-          # Remove from path when backtracking
-          nil
-        end
-    end
-  end
+    name: str
+    dependencies: List[str]
+    status: str = "pending"
 
-  defp topological_sort(graph) do
-    in_degree = calculate_in_degrees(graph)
-    queue = :queue.from_list(get_zero_in_degree_nodes(in_degree))
-    
-    topological_sort_helper(graph, in_degree, queue, [])
-  end
 
-  defp topological_sort_helper(_graph, _in_degree, queue, result) when :queue.is_empty(queue) do
-    Enum.reverse(result)
-  end
-  
-  defp topological_sort_helper(graph, in_degree, queue, result) do
-    {{:value, node}, new_queue} = :queue.out(queue)
-    new_result = [node | result]
-    
-    # Reduce in-degree for all dependent nodes
-    {updated_in_degree, updated_queue} = 
-      Enum.reduce(Map.get(graph, node, []), {in_degree, new_queue}, fn dependent, {acc_in_degree, acc_queue} ->
-        new_in_degree = Map.update!(acc_in_degree, dependent, &(&1 - 1))
-        
-        if Map.get(new_in_degree, dependent) == 0 do
-          {new_in_degree, :queue.in(dependent, acc_queue)}
-        else
-          {new_in_degree, acc_queue}
-        end
-      end)
-    
-    topological_sort_helper(graph, updated_in_degree, updated_queue, new_result)
-  end
+class DependencyResolver:
+    """Resolves task dependencies and creates execution order."""
 
-  defp calculate_in_degrees(graph) do
-    all_nodes = Map.keys(graph) ++ Enum.flat_map(Map.values(graph), & &1)
-    |> Enum.uniq()
-    
-    initial_degrees = Map.new(all_nodes, &{&1, 0})
-    
-    Enum.reduce(graph, initial_degrees, fn {_node, dependencies}, acc ->
-      Enum.reduce(dependencies, acc, fn dep, inner_acc ->
-        Map.update(inner_acc, dep, 1, &(&1 + 1))
-      end)
-    end)
-  end
+    def resolve_dependencies(self, tasks: List) -> List:
+        """Resolve dependencies and return tasks in execution order.
 
-  defp get_zero_in_degree_nodes(in_degree) do
-    in_degree
-    |> Enum.filter(fn {_node, degree} -> degree == 0 end)
-    |> Enum.map(fn {node, _degree} -> node end)
-  end
-end
+        Args:
+            tasks: List of task objects with 'name' and 'dependencies' attributes
+
+        Returns:
+            Tasks sorted in execution order
+
+        Raises:
+            CircularDependencyError: If circular dependency detected
+        """
+        # Build dependency graph
+        graph = self._build_dependency_graph(tasks)
+        task_map = {task.name: task for task in tasks}
+
+        # Detect cycles
+        cycle = self._find_cycle(graph)
+        if cycle:
+            raise CircularDependencyError(cycle)
+
+        # Topological sort
+        order = self._topological_sort(graph)
+
+        # Return tasks in order
+        return [task_map[name] for name in order if name in task_map]
+
+    def _build_dependency_graph(self, tasks: List) -> Dict[str, List[str]]:
+        """Build a dependency graph from task list.
+
+        Args:
+            tasks: List of task objects
+
+        Returns:
+            Dictionary mapping task names to their dependencies
+        """
+        graph = {}
+        for task in tasks:
+            name = task.name if hasattr(task, "name") else task.get("name")
+            deps = (
+                task.dependencies
+                if hasattr(task, "dependencies")
+                else task.get("dependencies", [])
+            )
+            graph[name] = deps if deps else []
+        return graph
+
+    def _find_cycle(self, graph: Dict[str, List[str]]) -> Optional[List[str]]:
+        """Detect circular dependencies in the dependency graph.
+
+        Args:
+            graph: Dependency graph
+
+        Returns:
+            List of task names forming a cycle, or None if no cycle
+        """
+        visited: Set[str] = set()
+        path: Set[str] = set()
+        path_list: List[str] = []
+
+        def dfs(node: str) -> Optional[List[str]]:
+            if node in path:
+                # Found cycle - extract it from path_list
+                cycle_start = path_list.index(node)
+                return path_list[cycle_start:] + [node]
+
+            if node in visited:
+                return None
+
+            visited.add(node)
+            path.add(node)
+            path_list.append(node)
+
+            for dep in graph.get(node, []):
+                cycle = dfs(dep)
+                if cycle:
+                    return cycle
+
+            path.remove(node)
+            path_list.pop()
+            return None
+
+        for node in graph:
+            if node not in visited:
+                cycle = dfs(node)
+                if cycle:
+                    return cycle
+
+        return None
+
+    def _topological_sort(self, graph: Dict[str, List[str]]) -> List[str]:
+        """Perform topological sort on the dependency graph.
+
+        Args:
+            graph: Dependency graph
+
+        Returns:
+            List of task names in execution order
+        """
+        # Calculate in-degrees
+        in_degree = self._calculate_in_degrees(graph)
+
+        # Start with nodes that have no dependencies
+        queue = [node for node, degree in in_degree.items() if degree == 0]
+        result = []
+
+        while queue:
+            node = queue.pop(0)
+            result.append(node)
+
+            # For each node that depends on this one, reduce in-degree
+            for dependent, deps in graph.items():
+                if node in deps:
+                    in_degree[dependent] -= 1
+                    if in_degree[dependent] == 0:
+                        queue.append(dependent)
+
+        return result
+
+    def _calculate_in_degrees(self, graph: Dict[str, List[str]]) -> Dict[str, int]:
+        """Calculate in-degrees for all nodes.
+
+        Args:
+            graph: Dependency graph
+
+        Returns:
+            Dictionary mapping task names to their in-degree
+        """
+        # Get all nodes (both keys and dependencies)
+        all_nodes = set(graph.keys())
+        for deps in graph.values():
+            all_nodes.update(deps)
+
+        # Initialize all to 0
+        in_degree = {node: 0 for node in all_nodes}
+
+        # Count dependencies
+        for node, deps in graph.items():
+            for dep in deps:
+                if dep in in_degree:
+                    pass  # dep doesn't depend on node
+            # The node depends on its deps, so node's in_degree = len(deps)
+            in_degree[node] = len(deps)
+
+        return in_degree
+
+    def get_ready_tasks(self, tasks: List) -> List:
+        """Get tasks that are ready to run (no pending dependencies).
+
+        Args:
+            tasks: List of task objects
+
+        Returns:
+            List of tasks with all dependencies completed
+        """
+        completed = {
+            t.name if hasattr(t, "name") else t.get("name")
+            for t in tasks
+            if (t.status if hasattr(t, "status") else t.get("status")) == "completed"
+        }
+
+        ready = []
+        for task in tasks:
+            name = task.name if hasattr(task, "name") else task.get("name")
+            status = task.status if hasattr(task, "status") else task.get("status")
+            deps = (
+                task.dependencies
+                if hasattr(task, "dependencies")
+                else task.get("dependencies", [])
+            )
+
+            if status == "pending" and all(dep in completed for dep in (deps or [])):
+                ready.append(task)
+
+        return ready

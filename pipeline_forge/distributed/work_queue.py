@@ -1,194 +1,238 @@
-defmodule PipelineForge.Distributed.WorkQueue do
-  @moduledoc """
-  Thread-safe work queue implementation with work stealing support.
-  Handles distributed task allocation across nodes.
-  """
+"""Thread-safe work queue implementation with work stealing support.
 
-  use GenServer
-  require Logger
+Handles distributed task allocation across nodes.
+"""
 
-  defstruct [
-    :queue,
-    :pending,
-    :completed,
-    :failed,
-    :node_id,
-    :steal_enabled,
-    :lock
-  ]
+import asyncio
+import logging
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional, Set, Deque
 
-  @type t :: %__MODULE__{
-    queue: :queue.queue(),
-    pending: MapSet.t(),
-    completed: MapSet.t(),
-    failed: MapSet.t(),
-    node_id: String.t(),
-    steal_enabled: boolean(),
-    lock: :atomics.atomics_ref()
-  }
+logger = logging.getLogger(__name__)
 
-  # Client API
 
-  def start_link(opts \\ []) do
-    node_id = Keyword.get(opts, :node_id, node() |> Atom.to_string())
-    GenServer.start_link(__MODULE__, [node_id: node_id], name: __MODULE__)
-  end
+@dataclass
+class WorkQueueStats:
+    """Statistics for a work queue."""
 
-  def enqueue_task(task) do
-    GenServer.call(__MODULE__, {:enqueue, task})
-  end
+    queued: int = 0
+    pending: int = 0
+    completed: int = 0
+    failed: int = 0
+    node_id: str = ""
+    steal_enabled: bool = True
 
-  def dequeue_task() do
-    GenServer.call(__MODULE__, :dequeue)
-  end
 
-  def steal_task(from_node) do
-    GenServer.call({__MODULE__, from_node}, :steal_request)
-  end
+class WorkQueue:
+    """Thread-safe work queue with work stealing support."""
 
-  def mark_completed(task_id) do
-    GenServer.cast(__MODULE__, {:completed, task_id})
-  end
+    def __init__(self, node_id: str = "local", steal_enabled: bool = True):
+        """Initialize the work queue.
 
-  def mark_failed(task_id, reason) do
-    GenServer.cast(__MODULE__, {:failed, task_id, reason})
-  end
+        Args:
+            node_id: Identifier for this node
+            steal_enabled: Whether work stealing is enabled
+        """
+        self.node_id = node_id
+        self.steal_enabled = steal_enabled
+        self._queue: Deque[Any] = deque()
+        self._pending: Set[str] = set()
+        self._completed: Set[str] = set()
+        self._failed: Set[str] = set()
+        self._lock = asyncio.Lock()
 
-  def get_stats() do
-    GenServer.call(__MODULE__, :stats)
-  end
+        logger.info(f"WorkQueue initialized for node {node_id}")
 
-  # Server Callbacks
+    async def enqueue_task(self, task: Any) -> bool:
+        """Add a task to the queue.
 
-  def init([node_id: node_id]) do
-    state = %__MODULE__{
-      queue: :queue.new(),
-      pending: MapSet.new(),
-      completed: MapSet.new(),
-      failed: MapSet.new(),
-      node_id: node_id,
-      steal_enabled: true,
-      lock: :atomics.new(1, [{:signed, false}])
-    }
+        Args:
+            task: Task to enqueue (must have 'id' attribute)
 
-    Logger.info("WorkQueue initialized for node #{node_id}")
-    {:ok, state}
-  end
+        Returns:
+            True if task was enqueued successfully
+        """
+        async with self._lock:
+            self._queue.append(task)
+            task_id = getattr(task, "id", getattr(task, "name", str(id(task))))
+            logger.debug(f"Task {task_id} enqueued on node {self.node_id}")
+            return True
 
-  def handle_call({:enqueue, task}, _from, state) do
-    # Acquire lock to prevent race conditions during enqueue
-    :atomics.put(state.lock, 1, 1)
-    
-    try do
-      new_queue = :queue.in(task, state.queue)
-      new_state = %{state | queue: new_queue}
-      
-      Logger.debug("Task #{task.id} enqueued on node #{state.node_id}")
-      {:reply, :ok, new_state}
-    after
-      :atomics.put(state.lock, 1, 0)
-    end
-  end
+    async def dequeue_task(self) -> Optional[Any]:
+        """Remove and return a task from the queue.
 
-  def handle_call(:dequeue, _from, state) do
-    # Acquire lock to prevent race conditions during dequeue
-    :atomics.put(state.lock, 1, 1)
-    
-    try do
-      case :queue.out(state.queue) do
-        {{:value, task}, new_queue} ->
-          new_pending = MapSet.put(state.pending, task.id)
-          new_state = %{state | queue: new_queue, pending: new_pending}
-          
-          Logger.debug("Task #{task.id} dequeued on node #{state.node_id}")
-          {:reply, {:ok, task}, new_state}
-        
-        {:empty, _} ->
-          {:reply, {:error, :empty}, state}
-      end
-    after
-      :atomics.put(state.lock, 1, 0)
-    end
-  end
+        Returns:
+            Task if available, None if queue is empty
+        """
+        async with self._lock:
+            if not self._queue:
+                return None
 
-  def handle_call(:steal_request, {from_pid, _ref}, state) do
-    if state.steal_enabled and :atomics.get(state.lock, 1) == 0 do
-      # Try to acquire lock for stealing
-      case :atomics.compare_exchange(state.lock, 1, 0, 1) do
-        :ok ->
-          try do
-            case steal_from_queue(state.queue) do
-              {:ok, task, new_queue} ->
-                new_state = %{state | queue: new_queue}
-                Logger.debug("Task #{task.id} stolen from node #{state.node_id}")
-                {:reply, {:ok, task}, new_state}
-              
-              {:error, :empty} ->
-                {:reply, {:error, :empty}, state}
-            end
-          after
-            :atomics.put(state.lock, 1, 0)
-          end
-        
-        _ ->
-          # Lock is held, cannot steal
-          {:reply, {:error, :busy}, state}
-      end
-    else
-      {:reply, {:error, :disabled}, state}
-    end
-  end
+            task = self._queue.popleft()
+            task_id = getattr(task, "id", getattr(task, "name", str(id(task))))
+            self._pending.add(task_id)
 
-  def handle_call(:stats, _from, state) do
-    stats = %{
-      queued: :queue.len(state.queue),
-      pending: MapSet.size(state.pending),
-      completed: MapSet.size(state.completed),
-      failed: MapSet.size(state.failed),
-      node_id: state.node_id,
-      steal_enabled: state.steal_enabled
-    }
-    {:reply, stats, state}
-  end
+            logger.debug(f"Task {task_id} dequeued on node {self.node_id}")
+            return task
 
-  def handle_cast({:completed, task_id}, state) do
-    new_pending = MapSet.delete(state.pending, task_id)
-    new_completed = MapSet.put(state.completed, task_id)
-    new_state = %{state | pending: new_pending, completed: new_completed}
-    
-    Logger.debug("Task #{task_id} marked as completed on node #{state.node_id}")
-    {:noreply, new_state}
-  end
+    async def steal_task(self) -> Optional[Any]:
+        """Attempt to steal a task from this queue.
 
-  def handle_cast({:failed, task_id, reason}, state) do
-    new_pending = MapSet.delete(state.pending, task_id)
-    new_failed = MapSet.put(state.failed, task_id)
-    new_state = %{state | pending: new_pending, failed: new_failed}
-    
-    Logger.warn("Task #{task_id} failed on node #{state.node_id}: #{inspect(reason)}")
-    {:noreply, new_state}
-  end
+        Called by other nodes to steal work. Steals from the end of the queue
+        to minimize contention with local dequeue operations.
 
-  # Private Functions
+        Returns:
+            Stolen task if available and stealing enabled, None otherwise
+        """
+        if not self.steal_enabled:
+            logger.debug(f"Work stealing disabled on node {self.node_id}")
+            return None
 
-  defp steal_from_queue(queue) do
-    case :queue.len(queue) do
-      0 ->
-        {:error, :empty}
-      
-      len when len > 1 ->
-        # Steal from the end of the queue to minimize contention
-        case :queue.out_r(queue) do
-          {{:value, task}, new_queue} ->
-            {:ok, task, new_queue}
-          
-          {:empty, _} ->
-            {:error, :empty}
-        end
-      
-      _ ->
-        # Don't steal if only one task remains
-        {:error, :empty}
-    end
-  end
-end
+        # Try to acquire lock without blocking
+        if self._lock.locked():
+            logger.debug(f"Queue busy on node {self.node_id}, cannot steal")
+            return None
+
+        async with self._lock:
+            # Don't steal if queue has 1 or fewer tasks
+            if len(self._queue) <= 1:
+                return None
+
+            # Steal from the end of the queue
+            task = self._queue.pop()
+            task_id = getattr(task, "id", getattr(task, "name", str(id(task))))
+
+            logger.debug(f"Task {task_id} stolen from node {self.node_id}")
+            return task
+
+    async def mark_completed(self, task_id: str) -> None:
+        """Mark a task as completed.
+
+        Args:
+            task_id: ID of the completed task
+        """
+        async with self._lock:
+            self._pending.discard(task_id)
+            self._completed.add(task_id)
+            logger.debug(f"Task {task_id} marked as completed on node {self.node_id}")
+
+    async def mark_failed(self, task_id: str, reason: Optional[str] = None) -> None:
+        """Mark a task as failed.
+
+        Args:
+            task_id: ID of the failed task
+            reason: Optional failure reason
+        """
+        async with self._lock:
+            self._pending.discard(task_id)
+            self._failed.add(task_id)
+            logger.warning(
+                f"Task {task_id} failed on node {self.node_id}: {reason or 'unknown'}"
+            )
+
+    async def requeue_task(self, task: Any, priority: bool = False) -> bool:
+        """Re-add a task to the queue (for retries).
+
+        Args:
+            task: Task to requeue
+            priority: If True, add to front of queue
+
+        Returns:
+            True if task was requeued successfully
+        """
+        async with self._lock:
+            task_id = getattr(task, "id", getattr(task, "name", str(id(task))))
+            self._pending.discard(task_id)
+            self._failed.discard(task_id)
+
+            if priority:
+                self._queue.appendleft(task)
+            else:
+                self._queue.append(task)
+
+            logger.debug(f"Task {task_id} requeued on node {self.node_id}")
+            return True
+
+    def get_stats(self) -> WorkQueueStats:
+        """Get queue statistics.
+
+        Returns:
+            WorkQueueStats with current queue state
+        """
+        return WorkQueueStats(
+            queued=len(self._queue),
+            pending=len(self._pending),
+            completed=len(self._completed),
+            failed=len(self._failed),
+            node_id=self.node_id,
+            steal_enabled=self.steal_enabled,
+        )
+
+    def get_stats_dict(self) -> Dict[str, Any]:
+        """Get queue statistics as dictionary.
+
+        Returns:
+            Dictionary with current queue state
+        """
+        stats = self.get_stats()
+        return {
+            "queued": stats.queued,
+            "pending": stats.pending,
+            "completed": stats.completed,
+            "failed": stats.failed,
+            "node_id": stats.node_id,
+            "steal_enabled": stats.steal_enabled,
+        }
+
+    @property
+    def queue_length(self) -> int:
+        """Get the current queue length."""
+        return len(self._queue)
+
+    @property
+    def is_empty(self) -> bool:
+        """Check if the queue is empty."""
+        return len(self._queue) == 0
+
+    def set_steal_enabled(self, enabled: bool) -> None:
+        """Enable or disable work stealing.
+
+        Args:
+            enabled: Whether work stealing should be enabled
+        """
+        self.steal_enabled = enabled
+        logger.info(
+            f"Work stealing {'enabled' if enabled else 'disabled'} "
+            f"on node {self.node_id}"
+        )
+
+    async def clear(self) -> int:
+        """Clear all tasks from the queue.
+
+        Returns:
+            Number of tasks cleared
+        """
+        async with self._lock:
+            count = len(self._queue)
+            self._queue.clear()
+            logger.info(f"Cleared {count} tasks from queue on node {self.node_id}")
+            return count
+
+    async def get_pending_tasks(self) -> Set[str]:
+        """Get set of pending task IDs.
+
+        Returns:
+            Set of task IDs currently being processed
+        """
+        async with self._lock:
+            return self._pending.copy()
+
+    async def get_failed_tasks(self) -> Set[str]:
+        """Get set of failed task IDs.
+
+        Returns:
+            Set of task IDs that have failed
+        """
+        async with self._lock:
+            return self._failed.copy()

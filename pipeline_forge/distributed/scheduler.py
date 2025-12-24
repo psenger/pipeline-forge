@@ -1,276 +1,293 @@
-defmodule PipelineForge.Distributed.Scheduler do
-  @moduledoc """
-  Enhanced distributed scheduler with improved work stealing algorithm.
-  Coordinates task distribution across multiple nodes with fault tolerance.
-  """
+"""Enhanced distributed scheduler with work stealing algorithm.
 
-  use GenServer
-  require Logger
-  alias PipelineForge.Distributed.{Node, WorkQueue}
+Coordinates task distribution across multiple nodes with fault tolerance.
+"""
 
-  defstruct [
-    :nodes,
-    :load_balancer,
-    :steal_threshold,
-    :steal_attempts,
-    :backoff_timer
-  ]
+import asyncio
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Any
+from enum import Enum
 
-  @steal_threshold 2
-  @max_steal_attempts 3
-  @backoff_base_ms 100
+logger = logging.getLogger(__name__)
 
-  # Client API
 
-  def start_link(opts \\ []) do
-    GenServer.start_link(__MODULE__, opts, name: __MODULE__)
-  end
+class SchedulerState(Enum):
+    """Scheduler state enumeration."""
 
-  def add_node(node_config) do
-    GenServer.call(__MODULE__, {:add_node, node_config})
-  end
+    IDLE = "idle"
+    RUNNING = "running"
+    STOPPED = "stopped"
 
-  def remove_node(node_id) do
-    GenServer.call(__MODULE__, {:remove_node, node_id})
-  end
 
-  def schedule_task(task) do
-    GenServer.call(__MODULE__, {:schedule_task, task})
-  end
+@dataclass
+class NodeInfo:
+    """Information about a registered node."""
 
-  def get_cluster_stats() do
-    GenServer.call(__MODULE__, :cluster_stats)
-  end
+    node_id: str
+    host: str
+    port: int
+    active: bool = True
+    last_seen: float = field(default_factory=time.time)
+    current_load: int = 0
+    max_capacity: int = 4
 
-  # Server Callbacks
 
-  def init(opts) do
-    steal_threshold = Keyword.get(opts, :steal_threshold, @steal_threshold)
-    
-    state = %__MODULE__{
-      nodes: %{},
-      load_balancer: :round_robin,
-      steal_threshold: steal_threshold,
-      steal_attempts: %{},
-      backoff_timer: nil
-    }
+@dataclass
+class SchedulerConfig:
+    """Configuration for the scheduler."""
 
-    # Start work stealing process
-    schedule_work_stealing()
-    
-    Logger.info("Distributed scheduler started with steal_threshold: #{steal_threshold}")
-    {:ok, state}
-  end
+    steal_threshold: int = 2
+    max_steal_attempts: int = 3
+    backoff_base_ms: int = 100
+    heartbeat_interval: float = 5.0
+    node_timeout: float = 30.0
 
-  def handle_call({:add_node, node_config}, _from, state) do
-    node_id = node_config[:node_id]
-    
-    case Map.has_key?(state.nodes, node_id) do
-      true ->
-        {:reply, {:error, :node_exists}, state}
-      
-      false ->
-        {:ok, node_pid} = Node.start_link(node_config)
-        new_nodes = Map.put(state.nodes, node_id, %{
-          pid: node_pid,
-          config: node_config,
-          last_seen: System.monotonic_time(:millisecond),
-          active: true
-        })
-        
-        Logger.info("Node #{node_id} added to cluster")
-        {:reply, :ok, %{state | nodes: new_nodes}}
-    end
-  end
 
-  def handle_call({:remove_node, node_id}, _from, state) do
-    case Map.get(state.nodes, node_id) do
-      nil ->
-        {:reply, {:error, :node_not_found}, state}
-      
-      node_info ->
-        GenServer.stop(node_info.pid)
-        new_nodes = Map.delete(state.nodes, node_id)
-        new_attempts = Map.delete(state.steal_attempts, node_id)
-        
-        Logger.info("Node #{node_id} removed from cluster")
-        {:reply, :ok, %{state | nodes: new_nodes, steal_attempts: new_attempts}}
-    end
-  end
+class Scheduler:
+    """Distributed scheduler with work stealing support."""
 
-  def handle_call({:schedule_task, task}, _from, state) do
-    case select_target_node(state) do
-      {:ok, node_id} ->
-        case assign_task_to_node(node_id, task, state) do
-          :ok ->
-            Logger.debug("Task #{task.id} scheduled to node #{node_id}")
-            {:reply, {:ok, node_id}, state}
-          
-          {:error, reason} ->
-            Logger.warn("Failed to schedule task #{task.id} to node #{node_id}: #{reason}")
-            {:reply, {:error, reason}, state}
-        end
-      
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-    end
-  end
+    def __init__(self, config: Optional[SchedulerConfig] = None):
+        """Initialize the scheduler.
 
-  def handle_call(:cluster_stats, _from, state) do
-    stats = collect_cluster_stats(state)
-    {:reply, stats, state}
-  end
+        Args:
+            config: Scheduler configuration
+        """
+        self.config = config or SchedulerConfig()
+        self.nodes: Dict[str, NodeInfo] = {}
+        self.state = SchedulerState.IDLE
+        self.steal_attempts: Dict[str, int] = {}
+        self._lock = asyncio.Lock()
+        self._work_stealing_task: Optional[asyncio.Task] = None
 
-  def handle_info(:work_stealing, state) do
-    new_state = attempt_work_stealing(state)
-    schedule_work_stealing()
-    {:noreply, new_state}
-  end
+        logger.info(
+            f"Scheduler initialized with steal_threshold={self.config.steal_threshold}"
+        )
 
-  def handle_info({:node_heartbeat, node_id}, state) do
-    case Map.get(state.nodes, node_id) do
-      nil ->
-        {:noreply, state}
-      
-      node_info ->
-        updated_info = %{node_info | last_seen: System.monotonic_time(:millisecond)}
-        new_nodes = Map.put(state.nodes, node_id, updated_info)
-        {:noreply, %{state | nodes: new_nodes}}
-    end
-  end
+    async def start(self) -> None:
+        """Start the scheduler."""
+        async with self._lock:
+            if self.state == SchedulerState.RUNNING:
+                return
 
-  # Private Functions
+            self.state = SchedulerState.RUNNING
+            self._work_stealing_task = asyncio.create_task(self._work_stealing_loop())
+            logger.info("Scheduler started")
 
-  defp select_target_node(state) do
-    active_nodes = get_active_nodes(state)
-    
-    case Enum.count(active_nodes) do
-      0 ->
-        {:error, :no_nodes_available}
-      
-      _ ->
-        # Simple round-robin for now, can be enhanced with load-based selection
-        node_id = active_nodes |> Enum.random()
-        {:ok, node_id}
-    end
-  end
+    async def stop(self) -> None:
+        """Stop the scheduler."""
+        async with self._lock:
+            if self.state != SchedulerState.RUNNING:
+                return
 
-  defp assign_task_to_node(node_id, task, state) do
-    case Map.get(state.nodes, node_id) do
-      nil ->
-        {:error, :node_not_found}
-      
-      node_info ->
-        try do
-          Node.assign_task(node_info.pid, task)
-          :ok
-        catch
-          :exit, reason ->
-            Logger.warn("Node #{node_id} died during task assignment: #{inspect(reason)}")
-            {:error, :node_unavailable}
-        end
-    end
-  end
+            self.state = SchedulerState.STOPPED
+            if self._work_stealing_task:
+                self._work_stealing_task.cancel()
+                try:
+                    await self._work_stealing_task
+                except asyncio.CancelledError:
+                    pass
+            logger.info("Scheduler stopped")
 
-  defp attempt_work_stealing(state) do
-    node_loads = get_node_loads(state)
-    
-    case find_steal_opportunities(node_loads, state.steal_threshold) do
-      [] ->
-        state
-      
-      opportunities ->
-        Enum.reduce(opportunities, state, fn {idle_node, busy_node}, acc_state ->
-          steal_work(idle_node, busy_node, acc_state)
-        end)
-    end
-  end
+    async def add_node(self, node_id: str, host: str, port: int) -> bool:
+        """Add a node to the scheduler.
 
-  defp find_steal_opportunities(node_loads, threshold) do
-    sorted_nodes = Enum.sort_by(node_loads, fn {_node, load} -> load end)
-    
-    case {List.first(sorted_nodes), List.last(sorted_nodes)} do
-      {{idle_node, idle_load}, {busy_node, busy_load}} 
-        when busy_load - idle_load >= threshold and idle_node != busy_node ->
-        [{idle_node, busy_node}]
-      
-      _ ->
-        []
-    end
-  end
+        Args:
+            node_id: Unique node identifier
+            host: Node host address
+            port: Node port
 
-  defp steal_work(idle_node, busy_node, state) do
-    attempts = Map.get(state.steal_attempts, idle_node, 0)
-    
-    if attempts < @max_steal_attempts do
-      case WorkQueue.steal_task(busy_node) do
-        {:ok, task} ->
-          case assign_task_to_node(idle_node, task, state) do
-            :ok ->
-              Logger.debug("Successfully stole task #{task.id} from #{busy_node} to #{idle_node}")
-              %{state | steal_attempts: Map.put(state.steal_attempts, idle_node, 0)}
-            
-            {:error, _reason} ->
-              increment_steal_attempts(state, idle_node)
-          end
-        
-        {:error, _reason} ->
-          increment_steal_attempts(state, idle_node)
-      end
-    else
-      # Back off if too many failed attempts
-      state
-    end
-  end
+        Returns:
+            True if node was added, False if already exists
+        """
+        async with self._lock:
+            if node_id in self.nodes:
+                logger.warning(f"Node {node_id} already exists")
+                return False
 
-  defp increment_steal_attempts(state, node_id) do
-    current_attempts = Map.get(state.steal_attempts, node_id, 0)
-    %{state | steal_attempts: Map.put(state.steal_attempts, node_id, current_attempts + 1)}
-  end
+            self.nodes[node_id] = NodeInfo(
+                node_id=node_id,
+                host=host,
+                port=port,
+            )
+            logger.info(f"Node {node_id} added to cluster")
+            return True
 
-  defp get_active_nodes(state) do
-    current_time = System.monotonic_time(:millisecond)
-    timeout_ms = 30_000  # 30 seconds
-    
-    state.nodes
-    |> Enum.filter(fn {_node_id, node_info} ->
-      node_info.active and (current_time - node_info.last_seen) < timeout_ms
-    end)
-    |> Enum.map(fn {node_id, _} -> node_id end)
-  end
+    async def remove_node(self, node_id: str) -> bool:
+        """Remove a node from the scheduler.
 
-  defp get_node_loads(state) do
-    state.nodes
-    |> Enum.map(fn {node_id, node_info} ->
-      case Node.get_load(node_info.pid) do
-        {:ok, load} -> {node_id, load}
-        {:error, _} -> {node_id, 0}  # Assume no load if can't get stats
-      end
-    end)
-  end
+        Args:
+            node_id: Node identifier to remove
 
-  defp collect_cluster_stats(state) do
-    total_nodes = map_size(state.nodes)
-    active_nodes = length(get_active_nodes(state))
-    
-    node_stats = state.nodes
-    |> Enum.map(fn {node_id, node_info} ->
-      case Node.get_stats(node_info.pid) do
-        {:ok, stats} -> {node_id, stats}
-        {:error, _} -> {node_id, %{error: "unavailable"}}
-      end
-    end)
-    |> Map.new()
-    
-    %{
-      total_nodes: total_nodes,
-      active_nodes: active_nodes,
-      node_stats: node_stats,
-      steal_threshold: state.steal_threshold
-    }
-  end
+        Returns:
+            True if node was removed, False if not found
+        """
+        async with self._lock:
+            if node_id not in self.nodes:
+                logger.warning(f"Node {node_id} not found")
+                return False
 
-  defp schedule_work_stealing() do
-    Process.send_after(self(), :work_stealing, 1000)  # Check every second
-  end
-end
+            del self.nodes[node_id]
+            self.steal_attempts.pop(node_id, None)
+            logger.info(f"Node {node_id} removed from cluster")
+            return True
+
+    async def schedule_task(self, task: Any) -> Optional[str]:
+        """Schedule a task to a node.
+
+        Args:
+            task: Task to schedule
+
+        Returns:
+            Node ID the task was assigned to, or None if no nodes available
+        """
+        async with self._lock:
+            node_id = await self._select_target_node()
+            if not node_id:
+                logger.error("No nodes available for scheduling")
+                return None
+
+            node = self.nodes[node_id]
+            node.current_load += 1
+
+            task_id = getattr(task, "id", getattr(task, "name", str(id(task))))
+            logger.debug(f"Task {task_id} scheduled to node {node_id}")
+            return node_id
+
+    async def _select_target_node(self) -> Optional[str]:
+        """Select the best node for task assignment.
+
+        Returns:
+            Node ID or None if no nodes available
+        """
+        active_nodes = self._get_active_nodes()
+        if not active_nodes:
+            return None
+
+        # Simple load-based selection: pick node with lowest load
+        min_load = float("inf")
+        selected = None
+
+        for node_id in active_nodes:
+            node = self.nodes[node_id]
+            if node.current_load < min_load:
+                min_load = node.current_load
+                selected = node_id
+
+        return selected
+
+    def _get_active_nodes(self) -> List[str]:
+        """Get list of active node IDs.
+
+        Returns:
+            List of active node IDs
+        """
+        current_time = time.time()
+        return [
+            node_id
+            for node_id, node in self.nodes.items()
+            if node.active
+            and (current_time - node.last_seen) < self.config.node_timeout
+        ]
+
+    async def record_heartbeat(self, node_id: str) -> None:
+        """Record a heartbeat from a node.
+
+        Args:
+            node_id: Node that sent heartbeat
+        """
+        async with self._lock:
+            if node_id in self.nodes:
+                self.nodes[node_id].last_seen = time.time()
+                self.nodes[node_id].active = True
+
+    async def record_task_completion(self, node_id: str) -> None:
+        """Record task completion on a node.
+
+        Args:
+            node_id: Node that completed a task
+        """
+        async with self._lock:
+            if node_id in self.nodes:
+                self.nodes[node_id].current_load = max(
+                    0, self.nodes[node_id].current_load - 1
+                )
+
+    async def _work_stealing_loop(self) -> None:
+        """Background loop for work stealing."""
+        while self.state == SchedulerState.RUNNING:
+            try:
+                await self._attempt_work_stealing()
+                await asyncio.sleep(1.0)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Error in work stealing loop: {e}")
+
+    async def _attempt_work_stealing(self) -> None:
+        """Attempt to steal work from busy nodes."""
+        async with self._lock:
+            node_loads = [
+                (node_id, node.current_load)
+                for node_id, node in self.nodes.items()
+                if node.active
+            ]
+
+            if len(node_loads) < 2:
+                return
+
+            # Sort by load
+            node_loads.sort(key=lambda x: x[1])
+            idle_node, idle_load = node_loads[0]
+            busy_node, busy_load = node_loads[-1]
+
+            # Check if imbalance exceeds threshold
+            if busy_load - idle_load >= self.config.steal_threshold:
+                await self._steal_work(idle_node, busy_node)
+
+    async def _steal_work(self, idle_node: str, busy_node: str) -> bool:
+        """Steal work from busy node to idle node.
+
+        Args:
+            idle_node: Node to receive work
+            busy_node: Node to steal from
+
+        Returns:
+            True if steal was successful
+        """
+        attempts = self.steal_attempts.get(idle_node, 0)
+        if attempts >= self.config.max_steal_attempts:
+            return False
+
+        # In a real implementation, this would coordinate with the work queue
+        logger.debug(f"Attempting to steal work from {busy_node} to {idle_node}")
+
+        # Simulate steal (in real implementation, would interact with work queue)
+        self.steal_attempts[idle_node] = attempts + 1
+        return True
+
+    def get_cluster_stats(self) -> Dict[str, Any]:
+        """Get cluster statistics.
+
+        Returns:
+            Dictionary of cluster stats
+        """
+        active_nodes = self._get_active_nodes()
+        total_load = sum(self.nodes[n].current_load for n in active_nodes)
+
+        return {
+            "total_nodes": len(self.nodes),
+            "active_nodes": len(active_nodes),
+            "total_load": total_load,
+            "scheduler_state": self.state.value,
+            "steal_threshold": self.config.steal_threshold,
+            "node_stats": {
+                node_id: {
+                    "active": node.active,
+                    "load": node.current_load,
+                    "last_seen": node.last_seen,
+                }
+                for node_id, node in self.nodes.items()
+            },
+        }

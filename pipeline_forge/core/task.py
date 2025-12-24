@@ -17,6 +17,10 @@ class TaskStatus(Enum):
     CANCELLED = "cancelled"
     SKIPPED = "skipped"
 
+
+# Alias for backwards compatibility
+TaskState = TaskStatus
+
 @dataclass
 class TaskMetrics:
     start_time: Optional[float] = None
@@ -44,28 +48,51 @@ class Task:
     def __init__(
         self,
         name: str,
-        func: Callable,
+        func: Optional[Callable] = None,
         dependencies: Optional[List[str]] = None,
         config: Optional[Dict[str, Any]] = None,
         retry_config: Optional[Dict[str, Any]] = None,
         timeout: Optional[float] = None,
-        priority: int = 0
+        priority: int = 0,
+        command: Optional[str] = None
     ):
         self.name = name
-        self.func = func
+        self.command = command
         self.dependencies = dependencies or []
         self.config = config or {}
         self.retry_config = retry_config or {}
         self.timeout = timeout
         self.priority = priority
-        
+
+        # If command is provided but no func, create a shell executor
+        if command and not func:
+            self.func = self._create_command_executor(command)
+        else:
+            self.func = func
+
         self._status = TaskStatus.PENDING
         self._result: Optional[TaskResult] = None
         self._metrics = TaskMetrics()
         self._event = asyncio.Event()
         self._lock = asyncio.Lock()
         self._cancelled = False
-        
+
+    def _create_command_executor(self, command: str) -> Callable:
+        """Create an async function that executes a shell command."""
+        async def execute_command(**kwargs):
+            process = await asyncio.create_subprocess_shell(
+                command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            stdout, stderr = await process.communicate()
+            if stdout:
+                print(stdout.decode().strip())
+            if process.returncode != 0:
+                raise RuntimeError(f"Command failed: {stderr.decode().strip()}")
+            return stdout.decode() if stdout else ""
+        return execute_command
+
     @property
     def status(self) -> TaskStatus:
         return self._status
